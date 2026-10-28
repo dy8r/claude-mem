@@ -6,6 +6,18 @@ from memd import config
 from mem import install
 
 
+@pytest.fixture(autouse=True)
+def no_real_launchctl(monkeypatch):
+    """launchctl acts on the real login session; a test that reaches it would stop the real memd."""
+    real_run = install.subprocess.run
+
+    def guarded(cmd, *a, **kw):
+        assert cmd[0] != "launchctl", f"test tried to run {cmd}"
+        return real_run(cmd, *a, **kw)
+
+    monkeypatch.setattr(install.subprocess, "run", guarded)
+
+
 @pytest.fixture
 def sandbox(tmp_path, monkeypatch):
     claude = tmp_path / "claude"

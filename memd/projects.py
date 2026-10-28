@@ -98,3 +98,42 @@ def upsert(conn, project: Project, now: str) -> None:
              remote_url = COALESCE(excluded.remote_url, projects.remote_url), updated_at = excluded.updated_at""",
         (project.id, project.name, project.root_path, project.remote_url, now),
     )
+
+
+def matches(pattern: str, name: str, root_path: str) -> bool:
+    """'sandwich' matches acme/sandwich (repo name), but not sandwich-streaming; globs and full
+    names ('acme/*', 'acme/sandwich') and paths ('~/Documents/fr') work too."""
+    from fnmatch import fnmatch
+
+    p = pattern.strip().lower().rstrip("/")
+    if not p:
+        return False
+    root = root_path.rstrip("/")
+    candidates = {name.lower(), name.lower().split("/")[-1], root.lower(), os.path.basename(root).lower()}
+    if p.startswith(("~", "/")):
+        return os.path.realpath(os.path.expanduser(p)) == os.path.realpath(root)
+    return any(fnmatch(c, p) for c in candidates)
+
+
+@dataclass(frozen=True)
+class Selection:
+    """Which projects memd indexes. No include list means every project; exclude always wins."""
+
+    include: tuple[str, ...] = ()
+    exclude: tuple[str, ...] = ()
+
+    @classmethod
+    def from_config(cls, cfg) -> "Selection":
+        return cls(tuple(cfg.include_projects or ()), tuple(cfg.exclude_projects or ()))
+
+    def allows(self, name: str, root_path: str) -> bool:
+        if any(matches(p, name, root_path) for p in self.exclude):
+            return False
+        return not self.include or any(matches(p, name, root_path) for p in self.include)
+
+    def allows_project(self, project: "Project") -> bool:
+        return self.allows(project.name, project.root_path)
+
+    @property
+    def everything(self) -> bool:
+        return not self.include and not self.exclude

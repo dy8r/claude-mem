@@ -18,13 +18,24 @@ A local memory layer for Claude Code, built from the [design doc](https://claude
 
 ```bash
 uv tool install --editable .
-mem backfill
+mem index --list                      # the projects found in your transcripts
+mem index --projects sandwich,terraform   # or just `mem index` for every project
 mem install --dry-run
 mem install
 mem doctor
 ```
 
 `mem install` registers the MCP server (user scope) and merges four hooks into `~/.claude/settings.json`, keeping your other hooks. It also appends the Memory section to `~/.claude/CLAUDE.md`, copies `skills/memory` and loads a launchd agent that keeps `memd` running. It backs up every file before it writes. `--only hooks,skill` limits it to the parts you name.
+
+## Choosing projects
+
+`mem index` indexes every transcript on disk. To limit it:
+
+- `--projects a,b` keeps only those projects. A name matches a repo name (`sandwich` matches `org/sandwich` but not `sandwich-streaming`), a full name, a glob (`org/*`) or a path (`~/Documents/fr`).
+- `--exclude a,b` leaves those projects out.
+- `--all` clears both lists.
+
+The choice is saved to `~/.claude-mem/config.toml`, and the daemon's live tail picks it up within one 10 s pass without a restart. Projects you leave out are removed from the store. Their transcripts and any notes are kept, so `--all` brings them back. Sessions in those projects still get your global preferences at startup but aren't recorded. `--dry-run` shows the table and what would be removed, and a name that matches no project is refused, so a typo can't empty the index. A session that moved between projects belongs to the one it ended in.
 
 ## Uninstall
 

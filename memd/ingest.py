@@ -255,11 +255,97 @@ def _parse(data: bytes, start_byte: int, start_line: int, first_index: int, is_s
     return meta, turns, consumed, line_no
 
 
+def _record_cwd(rec: dict) -> str | None:
+    if rec.get("type") == "worktree-state":
+        return (rec.get("worktreeSession") or {}).get("worktreePath")
+    if rec.get("type") == "relocated":
+        return rec.get("relocatedCwd")
+    return rec.get("cwd") if rec.get("type") in ("user", "assistant") else None
+
+
+def latest_cwd(path: Path) -> str | None:
+    """The working directory a transcript was last recorded in: the same cwd ingest stores the session
+    under, so selection and storage agree for sessions that moved between projects. Reads from the end."""
+    try:
+        size = path.stat().st_size
+        with open(path, "rb") as fh:
+            window = 256 * 1024
+            while True:
+                start = max(0, size - window)
+                fh.seek(start)
+                lines = fh.read(size - start).split(b"\n")
+                if start > 0:
+                    lines = lines[1:]  # first line is cut mid-way
+                for raw in reversed(lines):
+                    if b"cwd" not in raw.lower() and b"worktreePath" not in raw:
+                        continue
+                    try:
+                        cwd = _record_cwd(json.loads(raw))
+                    except json.JSONDecodeError:
+                        continue
+                    if cwd:
+                        return cwd
+                if start == 0:
+                    return None
+                window *= 8
+    except OSError:
+        return None
+
+
+def project_of(path: Path) -> projects.Project | None:
+    cwd = latest_cwd(path)
+    return projects.resolve(cwd) if cwd else None
+
+
+def discover(projects_dir: Path) -> list[dict]:
+    """Projects found in the transcripts on disk, with session counts, whether indexed or not."""
+    found: dict[str, dict] = {}
+    for path in iter_transcripts(projects_dir):
+        proj = project_of(path)
+        if proj is None:
+            continue
+        entry = found.setdefault(proj.id, {"id": proj.id, "name": proj.name, "root_path": proj.root_path,
+                                           "sessions": 0, "subagents": 0})
+        entry["subagents" if "subagents" in path.parts else "sessions"] += 1
+    return sorted(found.values(), key=lambda e: -e["sessions"])
+
+
+def prune(store: db.Store, selection: projects.Selection, dry_run: bool = False) -> list[dict]:
+    """Drop indexed transcripts (sessions, chunks, board rows) of projects the selection leaves out.
+    Notes are kept: unlike the ledger, they cannot be rebuilt from transcripts."""
+    conn = store.conn()
+    rows = conn.execute(
+        """SELECT p.id, p.name, p.root_path, COUNT(s.id) AS sessions,
+                  (SELECT COUNT(*) FROM chunks c JOIN sessions s2 ON s2.id = c.session_id WHERE s2.project_id = p.id) AS chunks
+           FROM projects p LEFT JOIN sessions s ON s.project_id = p.id GROUP BY p.id"""
+    ).fetchall()
+    dropped = [dict(r) for r in rows if r["sessions"] and not selection.allows(r["name"], r["root_path"])]
+    if dry_run or not dropped:
+        return dropped
+    with store.write() as w:
+        for d in dropped:
+            ids = "SELECT id FROM sessions WHERE project_id = ?"
+            w.execute(f"DELETE FROM chunks WHERE session_id IN ({ids})", (d["id"],))
+            w.execute(f"DELETE FROM board WHERE session_id IN ({ids})", (d["id"],))
+            w.execute("DELETE FROM sessions WHERE project_id = ?", (d["id"],))
+            if not w.execute("SELECT 1 FROM notes WHERE project_id = ? LIMIT 1", (d["id"],)).fetchone():
+                w.execute("DELETE FROM projects WHERE id = ?", (d["id"],))
+    return dropped
+
+
 class Ingester:
-    def __init__(self, store: db.Store, projects_dir: Path, ticket_prefixes: list[str] | None = None):
+    def __init__(self, store: db.Store, projects_dir: Path, ticket_prefixes: list[str] | None = None,
+                 selection: projects.Selection | None = None):
         self.store = store
         self.projects_dir = projects_dir
         self.config_prefixes = {p.upper() for p in (ticket_prefixes or [])}
+        self.selection = selection or projects.Selection()
+
+    def wanted(self, path: Path, cwd: str | None = None) -> bool:
+        if self.selection.everything:
+            return True
+        cwd = cwd or latest_cwd(path)
+        return bool(cwd) and self.selection.allows_project(projects.resolve(cwd))
 
     def _redactor(self, conn) -> Redactor:
         learned = set(filter(None, (db.get_meta(conn, "ticket_prefixes") or "").split(",")))
@@ -309,6 +395,8 @@ class Ingester:
                 reset = True
             else:
                 offset, line = row["last_offset"], row["last_line"]
+        if not self.wanted(path, row["cwd"] if row else None):
+            return 0
         base = conn.execute(
             "SELECT MAX(turn_index) AS m FROM chunks WHERE session_id = ?", (session_id,)
         ).fetchone()["m"]
@@ -388,9 +476,10 @@ class Ingester:
         return written
 
     def run(self, since: datetime | None = None, progress=None) -> dict:
-        paths = list(iter_transcripts(self.projects_dir, since))
+        found = list(iter_transcripts(self.projects_dir, since))
+        paths = [p for p in found if self.wanted(p)]
         self.learn_ticket_prefixes(paths)
-        stats = {"files": len(paths), "chunks": 0, "errors": 0}
+        stats = {"files": len(paths), "skipped": len(found) - len(paths), "chunks": 0, "errors": 0}
         for i, path in enumerate(paths):
             try:
                 stats["chunks"] += self.ingest_file(path)

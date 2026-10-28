@@ -20,13 +20,16 @@ def _ticket(branch: str | None) -> str | None:
     return f"{m.group(1).upper()}-{m.group(2)}"
 
 
-def _register(store: Store, payload: dict) -> projects.Project | None:
-    """Upsert the session and its board row. Identity comes from the project dir; the board from cwd."""
+def _register(store: Store, payload: dict, selection: projects.Selection | None = None) -> projects.Project | None:
+    """Upsert the session and its board row. Identity comes from the project dir; the board from cwd.
+    A project the selection leaves out is resolved (its session still gets global policy) but not written."""
     session_id = payload.get("session_id")
     cwd = payload.get("cwd") or payload.get("_project_dir")
     if not session_id or not cwd:
         return None
     project = projects.resolve(payload.get("_project_dir") or cwd)
+    if selection and not selection.allows_project(project):
+        return project
     here = projects.resolve(cwd)
     branch = projects.current_branch(cwd)
     worktree = here.worktree
@@ -65,28 +68,29 @@ def _heartbeat(store: Store, payload: dict) -> bool:
         return cur.rowcount > 0
 
 
-def session_start(store: Store, payload: dict, budget_tokens: int = 8000) -> str:
-    project = _register(store, payload)
+def session_start(store: Store, payload: dict, budget_tokens: int = 8000,
+                  selection: projects.Selection | None = None) -> str:
+    project = _register(store, payload, selection)
     if project is None:
         return ""
     return pack.build(store, project.id, payload.get("session_id"), budget_tokens, project.name)
 
 
-def prompt(store: Store, payload: dict) -> str:
+def prompt(store: Store, payload: dict, selection: projects.Selection | None = None) -> str:
     # The daemon may have started after this session did; register it on first sight.
     if not _heartbeat(store, payload):
-        _register(store, payload)
+        _register(store, payload, selection)
     return ""  # proactive recall arrives with embeddings in Phase 5
 
 
-def file_touched(store: Store, payload: dict) -> str:
+def file_touched(store: Store, payload: dict, selection: projects.Selection | None = None) -> str:
     session_id = payload.get("session_id")
     inp = payload.get("tool_input") or {}
     path = inp.get("file_path") or inp.get("notebook_path")
     if not session_id or not path:
         return ""
     if not _heartbeat(store, payload):
-        _register(store, payload)
+        _register(store, payload, selection)
     with store.write() as w:
         row = w.execute("SELECT files FROM board WHERE session_id = ?", (session_id,)).fetchone()
         if row is None:
@@ -123,10 +127,13 @@ HANDLERS = {
 }
 
 
-def handle(store: Store, event: str, payload: dict, budget_tokens: int = 8000) -> str:
+def handle(store: Store, event: str, payload: dict, budget_tokens: int = 8000,
+           selection: projects.Selection | None = None) -> str:
     fn = HANDLERS.get(event)
     if fn is None:
         return ""
     if fn is session_start:
-        return fn(store, payload, budget_tokens)
+        return fn(store, payload, budget_tokens, selection)
+    if fn in (prompt, file_touched):
+        return fn(store, payload, selection)
     return fn(store, payload)

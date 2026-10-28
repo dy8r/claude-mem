@@ -20,7 +20,7 @@ from pydantic import Field
 from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse, Response
 
-from . import config, db, hooks, ingest, memory, pack, search
+from . import config, db, hooks, ingest, memory, pack, projects, search
 from .db import Store
 
 log = logging.getLogger("memd")
@@ -43,7 +43,8 @@ def _readable_errors(fn):
     return wrapper
 
 
-def build_app(cfg: config.Config, store: Store):
+def build_app(cfg: config.Config, store: Store, live: config.Live | None = None):
+    live = live or config.Live(cfg)
     mcp = MCPServer("mem", instructions=INSTRUCTIONS)
     _tool = mcp.tool
 
@@ -157,7 +158,9 @@ def build_app(cfg: config.Config, store: Store):
             return PlainTextResponse("")
         event = request.path_params["event"]
         try:
-            text = hooks.handle(store, event, payload, cfg.pack_budget_tokens)
+            current = live.get()
+            text = hooks.handle(store, event, payload, current.pack_budget_tokens,
+                                projects.Selection.from_config(current))
         except Exception:
             log.exception("hook %s failed", event)
             text = ""
@@ -181,12 +184,16 @@ def build_app(cfg: config.Config, store: Store):
     return mcp.streamable_http_app(json_response=True, stateless_http=True, transport_security=security)
 
 
-def tail_forever(cfg: config.Config, store: Store, stop: threading.Event) -> None:
-    """Poll transcripts every few seconds; offsets make an unchanged file a single stat and one SELECT."""
-    ing = ingest.Ingester(store, cfg.projects_dir, cfg.ticket_prefixes)
+def tail_forever(live: config.Live, store: Store, stop: threading.Event) -> None:
+    """Poll transcripts every few seconds; offsets make an unchanged file a single stat and one SELECT.
+    The project selection is re-read each pass, so `mem index --projects` applies without a restart."""
+    cfg = live.get()
+    ing = ingest.Ingester(store, cfg.projects_dir, cfg.ticket_prefixes, projects.Selection.from_config(cfg))
     if db.get_meta(store.conn(), "ticket_prefixes") is None:
-        ing.learn_ticket_prefixes(list(ingest.iter_transcripts(cfg.projects_dir)))
+        ing.learn_ticket_prefixes([p for p in ingest.iter_transcripts(cfg.projects_dir) if ing.wanted(p)])
     while not stop.is_set():
+        cfg = live.get()
+        ing.selection = projects.Selection.from_config(cfg)
         for path in ingest.iter_transcripts(cfg.projects_dir):
             if stop.is_set():
                 break
@@ -207,10 +214,11 @@ def main(argv: list[str] | None = None) -> None:
         cfg.port = args.port
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s", stream=sys.stderr)
     store = Store(cfg.db_path)
+    live = config.Live(cfg)
     stop = threading.Event()
     if not args.no_tail:
-        threading.Thread(target=tail_forever, args=(cfg, store, stop), name="tail", daemon=True).start()
-    app = build_app(cfg, store)
+        threading.Thread(target=tail_forever, args=(live, store, stop), name="tail", daemon=True).start()
+    app = build_app(cfg, store, live)
     log.info("memd on %s, store %s", cfg.base_url, cfg.db_path)
     try:
         uvicorn.run(app, host=cfg.host, port=cfg.port, log_level="warning")

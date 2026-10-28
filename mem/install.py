@@ -43,6 +43,12 @@ def launch_agents_dir() -> Path:
     return Path(os.environ.get("MEM_LAUNCH_AGENTS_DIR", Path.home() / "Library" / "LaunchAgents"))
 
 
+def _drives_launchctl() -> bool:
+    """launchctl acts on the real login session whatever folder the plist is in, so a sandboxed run
+    (MEM_LAUNCH_AGENTS_DIR set, as in tests) must never call it: it would start or stop the real memd."""
+    return sys.platform == "darwin" and "MEM_LAUNCH_AGENTS_DIR" not in os.environ
+
+
 def _claude(*args: str) -> subprocess.CompletedProcess | None:
     """Run the claude CLI; with MEM_CLAUDE_DIR set, against that config dir instead of the real one."""
     claude = shutil.which("claude")
@@ -238,7 +244,7 @@ def install_launchd(cfg, dry_run: bool) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
         print(f"  launchd: wrote {path}")
-    if dry_run:
+    if dry_run or not _drives_launchctl():
         return
     domain = f"gui/{os.getuid()}"
     subprocess.run(["launchctl", "bootout", f"{domain}/{LABEL}"], capture_output=True)
@@ -339,7 +345,7 @@ def uninstall_mcp(cfg, dry_run: bool) -> None:
 def uninstall_launchd(cfg, dry_run: bool) -> None:
     path = launch_agents_dir() / f"{LABEL}.plist"
     domain = f"gui/{os.getuid()}"
-    loaded = sys.platform == "darwin" and subprocess.run(
+    loaded = _drives_launchctl() and subprocess.run(
         ["launchctl", "print", f"{domain}/{LABEL}"], capture_output=True).returncode == 0
     if not path.exists() and not loaded:
         print("  launchd: no memd agent")

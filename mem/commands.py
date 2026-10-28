@@ -8,7 +8,7 @@ import textwrap
 import time
 import urllib.request
 
-from memd import config, ingest, memory, pack, search
+from memd import config, ingest, memory, pack, projects, search
 from memd.db import Store
 
 
@@ -28,15 +28,78 @@ def daemon_up(cfg: config.Config) -> bool:
         return False
 
 
-def cmd_backfill(cfg, args) -> int:
+def _split(value: str | None) -> list[str]:
+    return [v.strip() for v in (value or "").split(",") if v.strip()]
+
+
+def _indexed_counts(store: Store) -> dict[str, int]:
+    rows = store.conn().execute(
+        "SELECT project_id, COUNT(*) AS n FROM sessions WHERE parent_session_id IS NULL GROUP BY project_id")
+    return {r["project_id"]: r["n"] for r in rows}
+
+
+def cmd_index(cfg, args) -> int:
+    """Index transcripts into the store, optionally choosing which projects. The choice is saved to
+    config.toml, so the daemon's live tail follows it too; projects left out are dropped from the store."""
+    include = _split(getattr(args, "projects", None))
+    exclude = _split(getattr(args, "exclude", None))
+    changing = bool(include or exclude or getattr(args, "all", False))
+    if getattr(args, "all", False):
+        sel = projects.Selection()
+    else:
+        sel = projects.Selection(
+            tuple(include) if include else tuple(cfg.include_projects),
+            tuple(exclude) if exclude else tuple(cfg.exclude_projects),
+        )
+
     store = _store(cfg)
-    since = ingest.parse_since(args.since)
+    found = ingest.discover(cfg.projects_dir)
+    indexed = _indexed_counts(store)
+    known = found + [dict(r) for r in store.conn().execute("SELECT id, name, root_path FROM projects")]
+    for pattern in sel.include + sel.exclude:
+        if not any(projects.matches(pattern, k["name"], k["root_path"]) for k in known):
+            print(f"mem index: no project matches {pattern!r}; see `mem index --list`", file=sys.stderr)
+            return 2
+
+    if getattr(args, "list", False) or args.dry_run:
+        print(f"{'project':<32} {'sessions':>8} {'subagents':>9} {'indexed':>8}  selected  root")
+        for p in found:
+            chosen = "yes" if sel.allows(p["name"], p["root_path"]) else "no"
+            root = p["root_path"].replace(os.path.expanduser("~"), "~")
+            print(f"{p['name'][:32]:<32} {p['sessions']:>8} {p['subagents']:>9} {indexed.get(p['id'], 0):>8}  "
+                  f"{chosen:<8}  {root}")
+        print("selection: " + _describe(sel))
+        if getattr(args, "list", False) and not args.dry_run:
+            return 0
+
+    if args.dry_run:
+        for d in ingest.prune(store, sel, dry_run=True):
+            print(f"would remove from the store: {d['name']} ({d['sessions']} sessions, {d['chunks']} chunks)")
+        print("dry run: nothing saved, removed or indexed")
+        return 0
+
+    if changing:
+        config.save(cfg, include_projects=list(sel.include), exclude_projects=list(sel.exclude))
+        print(f"saved selection to {cfg.toml_path}: {_describe(sel)}")
+    for d in ingest.prune(store, sel):
+        print(f"removed from the store: {d['name']} ({d['sessions']} sessions, {d['chunks']} chunks)")
     t0 = time.time()
-    ing = ingest.Ingester(store, cfg.projects_dir, cfg.ticket_prefixes)
-    stats = ing.run(since, progress=lambda m: print(m, file=sys.stderr))
-    print(f"backfill: {stats['files']} transcripts, {stats['chunks']} chunks written, "
-          f"{stats['errors']} errors, {time.time() - t0:.1f}s")
+    ing = ingest.Ingester(store, cfg.projects_dir, cfg.ticket_prefixes, sel)
+    stats = ing.run(ingest.parse_since(args.since), progress=lambda m: print(m, file=sys.stderr))
+    print(f"indexed: {stats['files']} transcripts, {stats['chunks']} chunks written, "
+          f"{stats['skipped']} skipped (not selected), {stats['errors']} errors, {time.time() - t0:.1f}s")
     return 1 if stats["errors"] else 0
+
+
+def _describe(sel: projects.Selection) -> str:
+    if sel.everything:
+        return "every project"
+    parts = []
+    if sel.include:
+        parts.append("only " + ", ".join(sel.include))
+    if sel.exclude:
+        parts.append("never " + ", ".join(sel.exclude))
+    return "; ".join(parts)
 
 
 def cmd_search(cfg, args) -> int:
@@ -113,7 +176,10 @@ def cmd_status(cfg, args) -> int:
     covered = set().union(*dirs_by_project.values()) if dirs_by_project else set()
     missing = [d for d in on_disk if d not in covered]
     if missing:
-        print(f"\n{len(missing)} transcript dirs with no top-level session indexed (empty, or subagents only):")
+        sel = projects.Selection.from_config(cfg)
+        why = "not selected, empty, or subagents only" if not sel.everything else "empty, or subagents only"
+        print(f"\nselection: {_describe(sel)}")
+        print(f"{len(missing)} transcript dirs with no top-level session indexed ({why}):")
         for d in missing[:10]:
             print(f"  {d}")
     return 0
@@ -190,9 +256,18 @@ def run(argv: list[str]) -> int:
     p = argparse.ArgumentParser(prog="mem", description="Claude Code memory layer")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    b = sub.add_parser("backfill", help="index every existing transcript")
+    ix = sub.add_parser("index", help="index past transcripts; choose projects with --projects or --exclude")
+    ix.add_argument("--projects", help="only these projects, comma separated (repo name, org/repo, glob or path); saved")
+    ix.add_argument("--exclude", help="never these projects, comma separated; saved")
+    ix.add_argument("--all", action="store_true", help="clear the selection and index every project")
+    ix.add_argument("--list", action="store_true", help="show the projects found in your transcripts and exit")
+    ix.add_argument("--dry-run", action="store_true", help="show what would be indexed and removed; change nothing")
+    ix.add_argument("--since", help="only transcripts modified on or after this date (YYYY-MM-DD)")
+    ix.set_defaults(fn=cmd_index)
+
+    b = sub.add_parser("backfill", help="same as `mem index` with the saved selection")
     b.add_argument("--since", help="only transcripts modified on or after this date (YYYY-MM-DD)")
-    b.set_defaults(fn=cmd_backfill)
+    b.set_defaults(fn=cmd_index, dry_run=False)
 
     s = sub.add_parser("search", help="search notes, or raw transcripts with --layer ledger")
     s.add_argument("query")
