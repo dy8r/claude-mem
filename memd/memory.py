@@ -281,7 +281,10 @@ def board(store: Store, project: str | None = None, exclude_session: str | None 
 
 
 def claim(store: Store, session_id: str, task: str, worktree: str | None = None, branch: str | None = None,
-          ticket: str | None = None, pr: str | None = None) -> dict:
+          ticket: str | None = None, pr: str | None = None, cwd: str | None = None, selection=None) -> dict:
+    """Put what this session is doing on the board. A session that never ran a SessionStart hook (a subagent,
+    a worker an orchestrator started, an agent without hooks) registers itself here by passing its worktree
+    or cwd."""
     with store.write() as w:
         cur = w.execute(
             """UPDATE board SET task = ?, worktree = COALESCE(?, worktree), branch = COALESCE(?, branch),
@@ -289,9 +292,30 @@ def claim(store: Store, session_id: str, task: str, worktree: str | None = None,
                WHERE session_id = ?""",
             (task, worktree, branch, ticket, pr, db.now_iso(), session_id),
         )
-        if cur.rowcount == 0:
-            raise MemError(f"session {session_id} is not on the board; it registers at SessionStart")
-    return {"ok": True, "summary": f"claimed: {task}"}
+        if cur.rowcount:
+            return {"ok": True, "summary": f"claimed: {task}"}
+    where = worktree or cwd
+    if not where:
+        raise MemError(f"session {session_id} is not on the board; pass worktree (or cwd) to register it")
+    from . import projects
+
+    project = projects.resolve(where)
+    if selection is not None and not selection.allows_project(project):
+        raise MemError(f"{project.name} is not a project memd tracks (see `mem index --list`)")
+    now = db.now_iso()
+    with store.write() as w:
+        projects.upsert(w, project, now)
+        w.execute(
+            """INSERT INTO sessions(id, project_id, transcript_path, cwd, worktree, branch, started_at)
+               VALUES (?, ?, '', ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING""",
+            (session_id, project.id, where, worktree or project.worktree, branch, now),
+        )
+        w.execute(
+            """INSERT INTO board(session_id, project_id, worktree, branch, ticket, pr, task, files, heartbeat_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, '[]', ?)""",
+            (session_id, project.id, worktree or project.worktree, branch, ticket, pr, task, now),
+        )
+    return {"ok": True, "summary": f"registered on the board and claimed: {task}"}
 
 
 def sessions(store: Store, project: str | None = None, since: str | None = None, limit: int = 10,

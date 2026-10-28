@@ -3,7 +3,7 @@ import json
 import pytest
 from conftest import prompt, reply, write_transcript
 
-from memd import hooks, ingest, memory, pack, search
+from memd import hooks, ingest, memory, pack, projects, search
 from mem.install import merge_hooks, hook_config
 
 
@@ -134,3 +134,21 @@ def test_pre_compact_checkpoint_and_compacted_start(store, projects_dir):
     assert store.conn().execute("SELECT COUNT(*) FROM chunks WHERE session_id = 'c1' AND turn_index = -1").fetchone()[0] == 1
     out = hooks.handle(store, "session-start", {**payload, "source": "compact"})
     assert "just compacted" in out and "session_id 'c1'" in out
+
+
+def test_workers_without_a_session_start_register_by_claiming(store):
+    # an orchestrator's two workers, each in its own worktree of the same repo
+    for part, wt in (("api", "/nonexistent/shop/.claude/worktrees/abc-1-api"), ("ui", "/nonexistent/shop/.claude/worktrees/abc-1-ui")):
+        res = memory.claim(store, f"worker-ABC-1-{part}", f"ABC-1 {part} part", worktree=wt, branch=f"ABC-1/{part}",
+                           ticket="ABC-1")
+        assert res["ok"] and "registered" in res["summary"]
+    rows = {r["session_id"]: r for r in memory.board(store)}
+    assert set(rows) == {"worker-ABC-1-api", "worker-ABC-1-ui"}
+    pid = store.conn().execute("SELECT DISTINCT project_id FROM board").fetchall()
+    assert len(pid) == 1  # both worktrees are one project, so each sees the other
+    assert [r["session_id"] for r in memory.board(store, pid[0][0], exclude_session="worker-ABC-1-api")] == ["worker-ABC-1-ui"]
+    assert memory.claim(store, "worker-ABC-1-api", "ABC-1 api part: tests")["summary"].startswith("claimed")
+    with pytest.raises(memory.MemError):
+        memory.claim(store, "stranger", "no place given")
+    with pytest.raises(memory.MemError):
+        memory.claim(store, "outsider", "x", cwd="/nonexistent/other", selection=projects.Selection(include=("shop",)))

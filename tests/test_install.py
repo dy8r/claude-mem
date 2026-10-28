@@ -146,3 +146,11 @@ def test_skill_update_keeps_backups_out_of_the_skill_folder(sandbox):
     assert list((cfg.home / "backups" / "skills" / "memory").iterdir())
     install.uninstall(cfg, only="skill")
     assert not [p for p in (sandbox / "skills").iterdir() if p.name.startswith("memory")]  # deleted, not kept as edited
+
+
+def test_agents_install_and_uninstall(sandbox):
+    cfg = config.load()
+    install.run(cfg, only="agents")
+    assert "name: main" in (sandbox / "agents" / "main.md").read_text()
+    install.uninstall(cfg, only="agents")
+    assert not (sandbox / "agents" / "main.md").exists()

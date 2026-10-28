@@ -20,9 +20,9 @@ from memd.claude_md import MARK_BEGIN, MARK_END
 from memd.claude_md import SECTION as CLAUDE_MD_SECTION
 
 LABEL = "com.claude-mem.memd"
-COMPONENTS = ["mcp", "hooks", "claude-md", "skill", "launchd", "codex"]
+COMPONENTS = ["mcp", "hooks", "claude-md", "skill", "agents", "launchd", "codex"]
 # Hooks go first so no session runs `mem` after the rest is gone; the store goes last, once memd is stopped.
-UNINSTALL_ORDER = ["hooks", "codex", "claude-md", "skill", "mcp", "launchd", "data"]
+UNINSTALL_ORDER = ["hooks", "codex", "claude-md", "skill", "agents", "mcp", "launchd", "data"]
 
 
 def claude_dir() -> Path:
@@ -237,6 +237,29 @@ def install_skill(cfg, dry_run: bool) -> None:
     _install_skills(cfg, claude_dir() / "skills", dry_run, "skill", "skills")
 
 
+def _agents_src() -> Path:
+    for cand in (Path(__file__).parent / "assets" / "agents", Path(__file__).resolve().parent.parent / "agents"):
+        if cand.exists():
+            return cand
+    raise SystemExit("mem install: agents/ not found next to the package")
+
+
+def install_agents(cfg, dry_run: bool) -> None:
+    """Claude Code agent files (main.md: `claude --agent main`). Codex uses the mem-orchestrate skill instead."""
+    for src in sorted(_agents_src().glob("*.md")):
+        _write(claude_dir() / "agents" / src.name, src.read_text(), dry_run, f"agent {src.stem}",
+               backup_into=cfg.home / "backups" / "agents")
+
+
+def uninstall_agents(cfg, dry_run: bool) -> None:
+    for src in sorted(_agents_src().glob("*.md")):
+        target = claude_dir() / "agents" / src.name
+        if not target.exists():
+            print(f"  agent {src.stem}: no {target}")
+            continue
+        _delete(target, dry_run, f"agent {src.stem}", backup=target.read_text() != src.read_text())
+
+
 def launchd_plist(cfg) -> bytes:
     path_env = os.pathsep.join(dict.fromkeys(
         [str(Path(sys.executable).parent), str(Path.home() / ".local" / "bin"), "/opt/homebrew/bin",
@@ -436,7 +459,7 @@ def uninstall_codex(cfg, dry_run: bool) -> None:
 
 INSTALLERS = {
     "mcp": install_mcp, "hooks": install_hooks, "claude-md": install_claude_md,
-    "skill": install_skill, "launchd": install_launchd, "codex": install_codex,
+    "skill": install_skill, "agents": install_agents, "launchd": install_launchd, "codex": install_codex,
 }
 
 
@@ -571,6 +594,7 @@ def uninstall(cfg, dry_run: bool = False, purge: bool = False, only: str | None 
     print("mem uninstall" + (" (dry run, nothing changed)" if dry_run else ""))
     steps = {
         "hooks": uninstall_hooks, "codex": uninstall_codex, "claude-md": uninstall_claude_md, "skill": uninstall_skill,
+        "agents": uninstall_agents,
         "mcp": uninstall_mcp, "launchd": uninstall_launchd,
         "data": lambda c, d: uninstall_data(c, d, purge),
     }
@@ -607,6 +631,8 @@ def doctor(cfg) -> int:
     check("CLAUDE.md section", md.exists() and MARK_BEGIN in md.read_text())
     for name in _skill_names():
         check(f"skill {name}", (claude_dir() / "skills" / name / "SKILL.md").exists())
+    for src in sorted(_agents_src().glob("*.md")):
+        check(f"agent {src.stem}", (claude_dir() / "agents" / src.name).exists())
     if codex_detected():
         home = codex_home()
         toml_text = (home / "config.toml").read_text() if (home / "config.toml").exists() else ""

@@ -188,10 +188,13 @@ def build_app(cfg: config.Config, store: Store, live: config.Live | None = None,
 
     @tool(name="claim", description=(
         "Say what this session is doing so sibling sessions can see it on the board. Call after starting a task "
-        "with one line describing it. session_id is in the memory block at session start."))
+        "with one line describing it. session_id is in the memory block at session start; a worker with no such "
+        "block (a subagent, or a session an orchestrator started) uses the name it was given and passes its "
+        "worktree path to register itself."))
     def claim(session_id: str, task: str, worktree: str | None = None, branch: str | None = None,
-              ticket: str | None = None, pr: str | None = None) -> dict:
-        return memory.claim(store, session_id, task, worktree, branch, ticket, pr)
+              ticket: str | None = None, pr: str | None = None, cwd: str | None = None) -> dict:
+        return memory.claim(store, session_id, task, worktree, branch, ticket, pr, cwd,
+                            projects.Selection.from_config(live.get()))
 
     @tool(name="supersede", description=(
         "A remembered fact has changed and the user confirmed the old one is wrong: write the new version, linked "
