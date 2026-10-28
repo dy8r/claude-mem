@@ -73,7 +73,45 @@ def session_start(store: Store, payload: dict, budget_tokens: int = 8000,
     project = _register(store, payload, selection)
     if project is None:
         return ""
-    return pack.build(store, project.id, payload.get("session_id"), budget_tokens, project.name)
+    text = pack.build(store, project.id, payload.get("session_id"), budget_tokens, project.name)
+    if payload.get("source") == "compact" and payload.get("session_id"):
+        text += (f"\n\nThis conversation was just compacted. Its full earlier record is in memory: search with "
+                 f"layer 'ledger' and session_id '{payload['session_id']}' for specifics (values, file names, what "
+                 f"was tried), or call distill_input with mode 'index' for a list of its prompts.")
+    return text
+
+
+def pre_compact(store: Store, payload: dict, ingest=None) -> str:
+    """Index the transcript now and leave a checkpoint in the ledger: the task, branch and files at the moment
+    the conversation is summarised, plus the recent prompts. Prints nothing: compaction must not wait on us."""
+    session_id = payload.get("session_id")
+    if not session_id:
+        return ""
+    if ingest and payload.get("transcript_path"):
+        ingest(payload["transcript_path"])
+    conn = store.conn()
+    if conn.execute("SELECT 1 FROM sessions WHERE id = ?", (session_id,)).fetchone() is None:
+        return ""  # not a selected project
+    b = conn.execute("SELECT * FROM board WHERE session_id = ?", (session_id,)).fetchone()
+    prompts = conn.execute(
+        """SELECT turn_index, substr(text, 1, 300) AS text FROM chunks WHERE session_id = ? AND role = 'user'
+           ORDER BY turn_index DESC LIMIT 8""", (session_id,)).fetchall()
+    lines = [f"[checkpoint before compaction ({payload.get('trigger') or 'auto'})]"]
+    if b:
+        lines.append(f"branch {b['branch'] or '?'} · worktree {b['worktree'] or '-'} · ticket {b['ticket'] or '-'} · PR {b['pr'] or '-'}")
+        if b["task"]:
+            lines.append(f"task: {b['task']}")
+        files = json.loads(b["files"] or "[]")
+        if files:
+            lines.append("files edited: " + ", ".join(files[-15:]))
+    if prompts:
+        lines.append("recent prompts, newest first:")
+        lines += [f"- turn {p['turn_index']}: {' '.join(p['text'].split())}" for p in prompts]
+    with store.write() as w:
+        # turn_index -1 keeps checkpoints out of the tail's open-turn rewrites
+        w.execute("INSERT INTO chunks(session_id, turn_index, role, ts, text) VALUES (?, -1, 'tool', ?, ?)",
+                  (session_id, db.now_iso(), "\n".join(lines)))
+    return ""
 
 
 def prompt(store: Store, payload: dict, selection: projects.Selection | None = None, recall=None) -> str:
@@ -83,11 +121,27 @@ def prompt(store: Store, payload: dict, selection: projects.Selection | None = N
     return recall(payload) if recall else ""
 
 
+def _touched_paths(payload: dict) -> list[str]:
+    """Edited file paths from a PostToolUse payload: Claude Code's file_path, or the file headers of a Codex
+    apply_patch (relative to the session's cwd)."""
+    import os
+
+    from .codex import PATCH_FILE
+
+    inp = payload.get("tool_input") or {}
+    if isinstance(inp, dict) and (inp.get("file_path") or inp.get("notebook_path")):
+        return [inp.get("file_path") or inp.get("notebook_path")]
+    patch = inp if isinstance(inp, str) else next(
+        (v for k, v in (inp.items() if isinstance(inp, dict) else []) if k in ("input", "patch", "command")
+         and isinstance(v, str)), "")
+    cwd = payload.get("cwd") or ""
+    return [p if os.path.isabs(p) else os.path.join(cwd, p) for p in (f.strip() for f in PATCH_FILE.findall(patch))]
+
+
 def file_touched(store: Store, payload: dict, selection: projects.Selection | None = None) -> str:
     session_id = payload.get("session_id")
-    inp = payload.get("tool_input") or {}
-    path = inp.get("file_path") or inp.get("notebook_path")
-    if not session_id or not path:
+    paths = _touched_paths(payload)
+    if not session_id or not paths:
         return ""
     if not _heartbeat(store, payload):
         _register(store, payload, selection)
@@ -95,7 +149,7 @@ def file_touched(store: Store, payload: dict, selection: projects.Selection | No
         row = w.execute("SELECT files FROM board WHERE session_id = ?", (session_id,)).fetchone()
         if row is None:
             return ""
-        files = [f for f in json.loads(row["files"] or "[]") if f != path] + [path]
+        files = [f for f in json.loads(row["files"] or "[]") if f not in paths] + paths
         w.execute("UPDATE board SET files = ? WHERE session_id = ?", (json.dumps(files[-MAX_BOARD_FILES:]), session_id))
     return ""
 
@@ -123,13 +177,14 @@ HANDLERS = {
     "session-end": session_end,
     "stop": other,
     "subagent-stop": other,
-    "pre-compact": other,
+    "pre-compact": pre_compact,
 }
 
 
 def handle(store: Store, event: str, payload: dict, budget_tokens: int = 8000,
-           selection: projects.Selection | None = None, recall=None) -> str:
-    """`recall` is a callable(payload) -> hook stdout, supplied by the daemon for UserPromptSubmit."""
+           selection: projects.Selection | None = None, recall=None, ingest=None) -> str:
+    """`recall` is a callable(payload) -> hook stdout, supplied by the daemon for UserPromptSubmit; `ingest` a
+    callable(transcript_path) used before compaction."""
     fn = HANDLERS.get(event)
     if fn is None:
         return ""
@@ -139,4 +194,6 @@ def handle(store: Store, event: str, payload: dict, budget_tokens: int = 8000,
         return fn(store, payload, selection, recall)
     if fn is file_touched:
         return fn(store, payload, selection)
+    if fn is pre_compact:
+        return fn(store, payload, ingest)
     return fn(store, payload)

@@ -43,3 +43,9 @@ def write_transcript(path: Path, records, mode="w"):
     with open(path, mode) as fh:
         for r in records:
             fh.write(json.dumps(r) + "\n")
+
+
+@pytest.fixture(autouse=True)
+def no_real_codex(tmp_path, monkeypatch):
+    """Never read the real ~/.codex from a test."""
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex-home"))

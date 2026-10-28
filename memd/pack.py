@@ -70,7 +70,7 @@ def build_with_ids(store: Store, project_id: str | None, session_id: str | None 
 
     waiting = conn.execute("SELECT COUNT(*) FROM review_queue WHERE decided_at IS NULL").fetchone()[0]
     if waiting:
-        sections[0] += f" {waiting} memory proposal(s) wait for the user's approval in /mem-review."
+        sections[0] += f" {waiting} memory proposal(s) wait for the user's approval in the mem-review skill."
 
     # 2. policy: global first, then this project's. Notes mirrored into CLAUDE.md are already in context.
     policy = conn.execute(
@@ -134,13 +134,13 @@ def build_with_ids(store: Store, project_id: str | None, session_id: str | None 
     if project_id:
         from . import prs as _prs
 
-        upkeep = [f"- PR merged: {p['title'] or p['url']} ({p['url']}): /mem-debrief would record what it settled"
+        upkeep = [f"- PR merged: {p['title'] or p['url']} ({p['url']}): the mem-debrief skill would record what it settled"
                   for p in _prs.pending(store, project_id)[:3]]
         pairs = conn.execute(
             """SELECT COUNT(*) FROM consolidation c JOIN notes a ON a.id = c.a_id
                WHERE c.decided_at IS NULL AND a.project_id = ?""", (project_id,)).fetchone()[0]
         if pairs:
-            upkeep.append(f"- {pairs} pair(s) of notes may repeat or contradict each other: /mem-tidy")
+            upkeep.append(f"- {pairs} pair(s) of notes may repeat or contradict each other: the mem-tidy skill")
         if upkeep:
             sections.append("## Memory upkeep (mention once if the user has a moment)\n" + "\n".join(upkeep))
             section_ids.append([])

@@ -128,24 +128,25 @@ def build_app(cfg: config.Config, store: Store, live: config.Live | None = None,
         "Search memory. Use when the user asks why, when, or whether something was done or tried, what was "
         "decided, or before re-asking the user. layer='notes' (default) searches distilled notes; layer='ledger' "
         "searches raw past turns of every session and returns excerpts; when no note matches, ledger excerpts "
-        "come back instead. Use the user's own words as the query. Open an excerpt in full with get('chunk:<id>')."))
+        "come back instead. Use the user's own words as the query. Open an excerpt in full with get('chunk:<id>'). "
+        "session_id limits ledger search to one session (after compaction: your own)."))
     def search_tool(query: str, project: str | None = None, kinds: list[str] | None = None,
                     since: str | None = None, until: str | None = None, entity: str | None = None,
                     layer: Literal["notes", "ledger"] = "notes", include_history: bool = False,
-                    limit: int = 8) -> dict:
+                    limit: int = 8, session_id: str | None = None) -> dict:
         if not query.strip():
             raise ValueError("query must not be empty")
         limit = max(1, min(limit, search.SEARCH_LIMIT_MAX))
         pid = memory.resolve_project_arg(store, project)
         conn = store.conn()
         qvec = embedder.query(query)
-        if layer == "notes":
+        if layer == "notes" and not session_id:
             notes = search.search_notes(conn, query, pid, kinds, since, until, entity, include_history, limit,
                                         qvec=qvec)
             if notes:
                 notes, cut = search.cap_tokens(notes)
                 return {"notes": notes, "truncated": cut, "summary": search.summary(notes, "notes", "created_at")}
-        rows = search.search_ledger(conn, query, pid, since, until, limit, qvec=qvec)
+        rows = search.search_ledger(conn, query, pid, since, until, limit, qvec=qvec, session_id=session_id)
         rows, cut = search.cap_tokens(rows)
         out = {"rows": rows, "layer": "ledger", "truncated": cut,
                "summary": search.summary(rows, "transcript excerpts", "ts")}
@@ -167,7 +168,7 @@ def build_app(cfg: config.Config, store: Store, live: config.Live | None = None,
         "Save a note the user confirmed. kind: policy (a standing preference), project_fact, gotcha, decision, "
         "attempt, plan, entity. scope: global, project:<id>, or path:<glob>. Pass this session's id (it is in the "
         "memory block at session start) as the source. policy and project_fact come back as a proposal that waits "
-        "for the user's approval in /mem-review; say so."))
+        "for the user's approval in the mem-review skill; say so."))
     def remember(kind: str, title: str, body: str, session_id: str, scope: str = "global",
                  project: str | None = None, tags: list[str] | None = None, entities: list[str] | None = None,
                  confidence: Annotated[float, Field(ge=0, le=1)] | None = None) -> dict:
@@ -194,18 +195,18 @@ def build_app(cfg: config.Config, store: Store, live: config.Live | None = None,
 
     @tool(name="supersede", description=(
         "A remembered fact has changed and the user confirmed the old one is wrong: write the new version, linked "
-        "to the old. Policy and project facts come back as a proposal for /mem-review."))
+        "to the old. Policy and project facts come back as a proposal for the mem-review skill."))
     def supersede(old_id: str, title: str, body: str, session_id: str) -> dict:
         return memory.supersede(store, old_id, title, body, session_id)
 
     @tool(name="forget", description=(
         "The user says a note is wrong or should not be surfaced: tombstone it (nothing is deleted). Policy and "
-        "project facts come back as a proposal for /mem-review."))
+        "project facts come back as a proposal for the mem-review skill."))
     def forget(id: str, reason: str, session_id: str) -> dict:
         return memory.forget(store, id, reason, session_id)
 
     @tool(name="review", description=(
-        "The review queue for durable memory. Use only from /mem-review or when the user explicitly asks to "
+        "The review queue for durable memory. Use only from the mem-review skill or when the user explicitly asks to "
         "approve or reject a proposal. action='list' returns pending proposals; action='decide' applies the user's "
         "decision (approve, edit with edited_title/edited_body, or reject) to one proposal id."))
     def review_tool(action: Literal["list", "decide"], id: str | None = None,
@@ -219,7 +220,7 @@ def build_app(cfg: config.Config, store: Store, live: config.Live | None = None,
         return review.decide(store, id, decision, edited_title, edited_body)
 
     @tool(name="debrief_input", description=(
-        "Step 1 of debriefing a merged PR (/mem-debrief): the rules, the PR's description and review feedback, the "
+        "Step 1 of debriefing a merged PR (the mem-debrief skill): the rules, the PR's description and review feedback, the "
         "sessions on its branch and the notes they saved, and open plans for its ticket. With no pr, lists merged PRs "
         "still waiting for a debrief. Then call save_debrief."))
     def debrief_input(pr: str | None = None, project: str | None = None) -> dict:
@@ -234,7 +235,7 @@ def build_app(cfg: config.Config, store: Store, live: config.Live | None = None,
 
     @tool(name="save_debrief", description=(
         "Step 2 of debriefing a merged PR: a digest, one decision per settled question, ids of plans the merge "
-        "completes, and proposals for review feedback that should change future work (they wait in /mem-review)."))
+        "completes, and proposals for review feedback that should change future work (they wait in the mem-review skill)."))
     def save_debrief(pr: str, digest: DebriefItem, decisions: list[DebriefItem] | None = None,
                      proposals: list[DebriefProposal] | None = None, closed_plans: list[str] | None = None) -> dict:
         counts = prs.save_debrief(store, pr, digest.model_dump(), [d.model_dump() for d in decisions or []],
@@ -242,7 +243,7 @@ def build_app(cfg: config.Config, store: Store, live: config.Live | None = None,
         return {**counts, "summary": "debrief saved: " + ", ".join(f"{v} {k}" for k, v in counts.items() if v)}
 
     @tool(name="tidy", description=(
-        "Consolidation (/mem-tidy). action='list' returns pairs of notes that may say the same or contradicting "
+        "Consolidation (the mem-tidy skill). action='list' returns pairs of notes that may say the same or contradicting "
         "things; action='decide' records your judgement for one pair: 'same' (fold the newer into the older), "
         "'newer' (the newer replaces the older), or 'different' (keep both)."))
     def tidy(action: Literal["list", "decide"], id: int | None = None,
@@ -256,7 +257,7 @@ def build_app(cfg: config.Config, store: Store, live: config.Live | None = None,
 
     @tool(name="sessions", description=(
         "Recent sessions with their titles, branches and PRs. Use when asked what happened lately in a repo. "
-        "undistilled=true lists only sessions whose notes have not been written yet (for /mem-distill)."))
+        "undistilled=true lists only sessions whose notes have not been written yet (for the mem-distill skill)."))
     def sessions(project: str | None = None, since: str | None = None,
                  limit: Annotated[int, Field(ge=1, le=200)] = 10, undistilled: bool = False) -> dict:
         rows = memory.sessions(store, memory.resolve_project_arg(store, project), since, limit,
@@ -274,7 +275,7 @@ def build_app(cfg: config.Config, store: Store, live: config.Live | None = None,
                             projects.Selection.from_config(current)).ingest_file(Path(row["transcript_path"]))
 
     @tool(name="distill_input", description=(
-        "Step 1 of saving a session to memory (/mem-save, /mem-distill). Returns the rules for what to save and the "
+        "Step 1 of saving a session to memory (the mem-save and mem-distill skills). Returns the rules for what to save and the "
         "session's numbered turns. mode='index' (for the session you are in: you already have the conversation) "
         "returns one line per turn so you can cite turn numbers; mode='full' (for a past session) returns the turns' "
         "text, split into parts for long sessions: read every part (part=1, 2, ...) before saving. Then call "
@@ -304,7 +305,7 @@ def build_app(cfg: config.Config, store: Store, live: config.Live | None = None,
     @tool(name="save_digest", description=(
         "Step 2 of saving a session to memory: write what distill_input's rules ask for. Every item cites the turn "
         "numbers it comes from (source_turns); items citing no real turn are dropped. decisions, attempts and gotchas "
-        "are saved at once; proposals (policy, project_fact) wait for the user in /mem-review. Empty lists are fine."))
+        "are saved at once; proposals (policy, project_fact) wait for the user in the mem-review skill. Empty lists are fine."))
     def save_digest(session_id: str, digest: Digest, decisions: list[Item] | None = None,
                     attempts: list[Item] | None = None, gotchas: list[Gotcha] | None = None,
                     proposals: list[Proposal] | None = None) -> dict:
@@ -319,7 +320,7 @@ def build_app(cfg: config.Config, store: Store, live: config.Live | None = None,
         saved = ", ".join(f"{v} {k}" for k, v in counts.items() if v and k != "dropped")
         return {**counts, "summary": f"saved {saved or 'nothing new'}"
                 + (f"; {counts['dropped']} dropped (no valid source_turns)" if counts["dropped"] else "")
-                + (f"; {waiting} proposal(s) wait in /mem-review" if waiting else "")}
+                + (f"; {waiting} proposal(s) wait in the mem-review skill" if waiting else "")}
 
     def _local_only(request: Request) -> bool:
         host = (request.headers.get("host") or "").split(":")[0]
@@ -347,8 +348,11 @@ def build_app(cfg: config.Config, store: Store, live: config.Live | None = None,
         try:
             current = live.get()
             selection = projects.Selection.from_config(current)
+            def ingest_now(path: str) -> None:
+                ingest.Ingester(store, current.projects_dir, current.ticket_prefixes, selection).ingest_file(Path(path))
+
             text = await run_in_threadpool(hooks.handle, store, event, payload, current.pack_budget_tokens,
-                                           selection, timed_recall)
+                                           selection, timed_recall, ingest_now)
             if event == "session-end" and current.background_distill:
                 _queue_digest(payload.get("session_id"))
         except Exception:
@@ -389,13 +393,14 @@ def tail_forever(live: config.Live, store: Store, stop: threading.Event) -> None
     The project selection is re-read each pass, so `mem index --projects` applies without a restart."""
     embed.background_thread()
     cfg = live.get()
-    ing = ingest.Ingester(store, cfg.projects_dir, cfg.ticket_prefixes, projects.Selection.from_config(cfg))
+    ing = ingest.Ingester(store, cfg.projects_dir, cfg.ticket_prefixes, projects.Selection.from_config(cfg),
+                          cfg.codex_home if cfg.index_codex else None)
     if db.get_meta(store.conn(), "ticket_prefixes") is None:
-        ing.learn_ticket_prefixes([p for p in ingest.iter_transcripts(cfg.projects_dir) if ing.wanted(p)])
+        ing.learn_ticket_prefixes([p for p in ingest.iter_all(cfg.projects_dir, ing.codex_home) if ing.wanted(p)])
     while not stop.is_set():
         cfg = live.get()
         ing.selection = projects.Selection.from_config(cfg)
-        for path in ingest.iter_transcripts(cfg.projects_dir):
+        for path in ingest.iter_all(cfg.projects_dir, ing.codex_home):
             if stop.is_set():
                 break
             try:

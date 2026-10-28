@@ -155,9 +155,12 @@ def search_notes(conn, query: str, project: str | None = None, kinds: list[str] 
 
 def search_ledger(conn, query: str, project: str | None = None, since: str | None = None,
                   until: str | None = None, limit: int = 8, roles: list[str] | None = None,
-                  qvec: bytes | None = None) -> list[dict]:
+                  qvec: bytes | None = None, session_id: str | None = None) -> list[dict]:
     """Raw past turns: (0.6 bm25_norm + 0.4 cosine) x (0.5 + 0.5 recency), as ~400-char excerpts."""
     where, fargs = "", []
+    if session_id:
+        where += " AND c.session_id = ?"
+        fargs.append(session_id)
     if project:
         where += " AND s.project_id = ?"
         fargs.append(project)

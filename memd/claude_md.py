@@ -45,9 +45,15 @@ def render_managed(text: str, lines: list[str]) -> str | None:
     return text[:start] + section[:head] + body + text[end:]
 
 
-def write_managed(lines: list[str], backup_dir: Path) -> Path | None:
+def targets() -> list[Path]:
+    """Every instructions file that carries the mem section: Claude Code's CLAUDE.md and Codex's AGENTS.md."""
+    codex = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")) / "AGENTS.md"
+    return [p for p in (path(), codex) if p.exists() and MARK_BEGIN in p.read_text()]
+
+
+def write_managed(lines: list[str], backup_dir: Path, target: Path | None = None) -> Path | None:
     """Rewrite the managed block; back up the previous file into backup_dir. None if nothing to do."""
-    target = path()
+    target = target or path()
     if not target.exists():
         return None
     old = target.read_text()
@@ -55,6 +61,6 @@ def write_managed(lines: list[str], backup_dir: Path) -> Path | None:
     if new is None or new == old:
         return None
     backup_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(target, backup_dir / f"CLAUDE.md.{time.strftime('%Y%m%d%H%M%S')}.{os.getpid()}")
+    shutil.copy2(target, backup_dir / f"{target.name}.{time.strftime('%Y%m%d%H%M%S')}.{os.getpid()}")
     target.write_text(new)
     return target

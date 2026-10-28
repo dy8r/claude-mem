@@ -5,6 +5,8 @@ description: Use before answering any question about the past or about other ses
 
 # Memory
 
+Works the same in Claude Code and Codex. If the `mem` tools are not loaded yet, look them up first (tool search for "mem"). Skills are invoked as `/name` in Claude Code and `$name` in Codex.
+
 The `mem` server holds every past session on this machine, indexed turn by turn, plus distilled notes with sources. The memory block at session start is the short version (it also gives this session's id); this skill is for everything else.
 
 ## Search before you ask

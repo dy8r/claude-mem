@@ -94,7 +94,7 @@ def remember(store: Store, kind: str, title: str, body: str, scope: str = "globa
                                  retro.get("cause"), retro.get("fix") or body.strip(),
                                  retro.get("where") or ("~/.claude/CLAUDE.md" if kind == "policy" else scope))
             return {"proposal_id": proposal_id, "note_id": note_id, "status": "proposed",
-                    "summary": f"Proposed {kind} note; it waits in /mem-review before any session sees it."}
+                    "summary": f"Proposed {kind} note; it waits in the mem-review skill before any session sees it."}
     return {"id": note_id, "cite": f"[mem:{note_id}]", "status": "active", "summary": f"Saved {kind} note {note_id}."}
 
 
@@ -128,7 +128,7 @@ def _note(conn, note_id: str):
 def supersede(store: Store, old_id: str, title: str, body: str, session_id: str | None = None,
               typed_by_user: bool = False) -> dict:
     """A fact changed: write the new note and link it to the old one. Policy and project facts are only
-    proposed; the swap happens when the user approves it in /mem-review."""
+    proposed; the swap happens when the user approves it in the mem-review skill."""
     old = _note(store.conn(), old_id)
     if old["status"] != "active":
         raise MemError(f"note {old_id} is {old['status']}, not active")
@@ -151,7 +151,7 @@ def supersede(store: Store, old_id: str, title: str, body: str, session_id: str 
             rid = _queue(w, new_id, "supersede", f"Replace: {old['title']}", None, body.strip(),
                          "~/.claude/CLAUDE.md" if old["kind"] == "policy" else old["scope"])
             return {"proposal_id": rid, "note_id": new_id, "status": "proposed",
-                    "summary": "Proposed the replacement; it waits in /mem-review."}
+                    "summary": "Proposed the replacement; it waits in the mem-review skill."}
         w.execute("UPDATE notes SET status = 'superseded', superseded_by = ? WHERE id = ?", (new_id, old_id))
     return {"id": new_id, "cite": f"[mem:{new_id}]", "status": "active", "supersedes": old_id,
             "summary": f"{old_id} superseded by {new_id}"}
@@ -169,7 +169,7 @@ def forget(store: Store, note_id: str, reason: str, session_id: str | None = Non
         if gated:
             rid = _queue(w, note_id, "retire", f"Forget: {note['title']}", reason, None,
                          "~/.claude/CLAUDE.md" if note["kind"] == "policy" else note["scope"])
-            return {"proposal_id": rid, "status": "proposed", "summary": "Retirement proposed; it waits in /mem-review."}
+            return {"proposal_id": rid, "status": "proposed", "summary": "Retirement proposed; it waits in the mem-review skill."}
         w.execute("UPDATE notes SET status = 'tombstone', last_seen_at = ? WHERE id = ?", (db.now_iso(), note_id))
         _queue(w, note_id, "retire", f"Forget: {note['title']}", reason, None, note["scope"],
                decided="approved")

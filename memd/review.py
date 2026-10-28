@@ -121,15 +121,15 @@ def mirror_policies(store: Store, backup_dir=None) -> str | None:
     for r in rows:
         body = " ".join(r["body"].split())
         lines.append(f"- {r['title']}" + ("" if body == r["title"] else f": {body}") + f" [mem:{r['id']}]")
-    target = claude_md.path()
-    holds = target.exists() and claude_md.render_managed(target.read_text(), lines) is not None
-    changed = claude_md.write_managed(lines, backup_dir or (config.load().home / "backups")) if holds else None
+    holders = [t for t in claude_md.targets() if claude_md.render_managed(t.read_text(), lines) is not None]
+    backups = backup_dir or (config.load().home / "backups")
+    changed = [c for t in holders if (c := claude_md.write_managed(lines, backups, t))]
     with store.write() as w:
         w.execute("UPDATE notes SET mirrored_to = NULL WHERE kind = 'policy'")
-        if holds:
+        if holders:
             for r in rows:
-                w.execute("UPDATE notes SET mirrored_to = ? WHERE id = ?", (str(target), r["id"]))
-    return str(changed) if changed else None
+                w.execute("UPDATE notes SET mirrored_to = ? WHERE id = ?", (", ".join(map(str, holders)), r["id"]))
+    return ", ".join(map(str, changed)) if changed else None
 
 
 def as_table(items: list[dict]) -> str:

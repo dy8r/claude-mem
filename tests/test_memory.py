@@ -111,3 +111,26 @@ def test_merge_hooks_is_idempotent_and_keeps_other_hooks():
     starts = [h for g in once["hooks"]["SessionStart"] for h in g["hooks"]]
     assert [h["command"] for h in starts] == ["/new/bin/mem"]
     assert json.dumps(once)  # serialisable
+
+
+def test_pre_compact_checkpoint_and_compacted_start(store, projects_dir):
+    path = projects_dir / "-repo" / "c1.jsonl"
+    write_transcript(path, [prompt("set the retry limit to 7 in billing", "2026-10-01T10:00:00Z"),
+                            reply([{"type": "text", "text": "done"}], "2026-10-01T10:00:01Z")])
+    payload = {"session_id": "c1", "cwd": "/nonexistent/repo", "transcript_path": str(path)}
+    hooks.handle(store, "session-start", payload)
+    hooks.handle(store, "file-touched", {**payload, "tool_input": {"file_path": "/nonexistent/repo/billing.py"}})
+    ing = ingest.Ingester(store, projects_dir)
+    assert hooks.handle(store, "pre-compact", {**payload, "trigger": "auto"},
+                        ingest=lambda p: ing.ingest_file(__import__("pathlib").Path(p))) == ""
+    rows = search.search_ledger(store.conn(), "retry limit billing", session_id="c1")
+    texts = " ".join(r["excerpt"] for r in rows)
+    assert "checkpoint before compaction" in texts or any(r["turn"] == -1 for r in rows)
+    cp = store.conn().execute("SELECT text FROM chunks WHERE session_id = 'c1' AND turn_index = -1").fetchone()[0]
+    assert "billing.py" in cp and "set the retry limit to 7" in cp
+    # a later tail pass rewrites the open turn but keeps the checkpoint
+    write_transcript(path, [reply([{"type": "text", "text": "more"}], "2026-10-01T10:00:02Z")], mode="a")
+    ing.ingest_file(path)
+    assert store.conn().execute("SELECT COUNT(*) FROM chunks WHERE session_id = 'c1' AND turn_index = -1").fetchone()[0] == 1
+    out = hooks.handle(store, "session-start", {**payload, "source": "compact"})
+    assert "just compacted" in out and "session_id 'c1'" in out

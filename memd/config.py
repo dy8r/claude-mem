@@ -13,13 +13,16 @@ from pathlib import Path
 KEYS = ("host", "port", "pack_budget_tokens", "ticket_prefixes", "ingest_interval_s",
         "include_projects", "exclude_projects",
         "background_distill", "distill_model", "distill_budget_usd", "distill_min_user_turns", "claude_bin",
-        "recall_mode", "recall_min_similarity", "recall_min_relevance", "pr_poll_interval_s", "nightly_hour")
+        "recall_mode", "recall_min_similarity", "recall_min_relevance", "pr_poll_interval_s", "nightly_hour",
+        "index_codex")
 
 
 @dataclass
 class Config:
     home: Path
     projects_dir: Path
+    codex_home: Path = field(default_factory=lambda: Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")))
+    index_codex: bool = True              # also index OpenAI Codex sessions ($CODEX_HOME/sessions)
     host: str = "127.0.0.1"
     port: int = 7077
     pack_budget_tokens: int = 8000

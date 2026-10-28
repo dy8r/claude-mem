@@ -191,7 +191,7 @@ def decide(store: Store, pair_id: int, verdict: str) -> dict:
             if a["kind"] in memory.GATED_KINDS:
                 memory._queue(w, a["id"], "retire", f"Replaced by a newer note: {b['title']}",
                               f"newer note {b['id']} contradicts it", None, a["scope"])
-                summary = f"proposed retiring {a['id']} in /mem-review"
+                summary = f"proposed retiring {a['id']} in the mem-review skill"
             else:
                 w.execute("UPDATE notes SET status = 'superseded', superseded_by = ? WHERE id = ?", (b["id"], a["id"]))
                 w.execute("UPDATE notes SET supersedes = COALESCE(supersedes, ?) WHERE id = ?", (a["id"], b["id"]))

@@ -114,12 +114,29 @@ def _prompt_role(rec: dict, text: str) -> str:
 
 
 def session_identity(path: Path, projects_dir: Path) -> tuple[str, str | None]:
-    """(session_id, parent_session_id). Subagent files live under <parent>/subagents/**/agent-<id>.jsonl."""
+    """(session_id, parent_session_id). Subagent files live under <parent>/subagents/**/agent-<id>.jsonl;
+    Codex rollouts carry their thread id at the end of the file name."""
+    from . import codex
+
+    if codex.is_rollout(path):
+        return codex.session_id(path), None
     rel = path.relative_to(projects_dir).parts
     if "subagents" in rel:
         parent = rel[rel.index("subagents") - 1]
         return path.stem, parent
     return path.stem, None
+
+
+def iter_all(projects_dir: Path, codex_home: Path | None = None, since: datetime | None = None):
+    """Every transcript memd knows how to read: Claude Code's, then Codex's."""
+    from . import codex
+
+    yield from iter_transcripts(projects_dir, since)
+    if codex_home is not None:
+        since_ts = since.timestamp() if since else None
+        for path in codex.iter_rollouts(codex_home):
+            if since_ts is None or path.stat().st_mtime >= since_ts:
+                yield path
 
 
 def iter_transcripts(projects_dir: Path, since: datetime | None = None):
@@ -256,6 +273,8 @@ def _parse(data: bytes, start_byte: int, start_line: int, first_index: int, is_s
 
 
 def _record_cwd(rec: dict) -> str | None:
+    if rec.get("type") in ("session_meta", "turn_context"):  # Codex
+        return (rec.get("payload") or {}).get("cwd")
     if rec.get("type") == "worktree-state":
         return (rec.get("worktreeSession") or {}).get("worktreePath")
     if rec.get("type") == "relocated":
@@ -297,10 +316,10 @@ def project_of(path: Path) -> projects.Project | None:
     return projects.resolve(cwd) if cwd else None
 
 
-def discover(projects_dir: Path) -> list[dict]:
+def discover(projects_dir: Path, codex_home: Path | None = None) -> list[dict]:
     """Projects found in the transcripts on disk, with session counts, whether indexed or not."""
     found: dict[str, dict] = {}
-    for path in iter_transcripts(projects_dir):
+    for path in iter_all(projects_dir, codex_home):
         proj = project_of(path)
         if proj is None:
             continue
@@ -335,9 +354,10 @@ def prune(store: db.Store, selection: projects.Selection, dry_run: bool = False)
 
 class Ingester:
     def __init__(self, store: db.Store, projects_dir: Path, ticket_prefixes: list[str] | None = None,
-                 selection: projects.Selection | None = None):
+                 selection: projects.Selection | None = None, codex_home: Path | None = None):
         self.store = store
         self.projects_dir = projects_dir
+        self.codex_home = codex_home
         self.config_prefixes = {p.upper() for p in (ticket_prefixes or [])}
         self.selection = selection or projects.Selection()
 
@@ -405,7 +425,12 @@ class Ingester:
         with open(path, "rb") as fh:
             fh.seek(offset)
             data = fh.read(size - offset)
-        meta, turns, consumed, end_line = _parse(data, offset, line, first_index, parent is not None)
+        from . import codex
+
+        if codex.is_rollout(path):
+            meta, turns, consumed, end_line = codex.parse(data, offset, line, first_index)
+        else:
+            meta, turns, consumed, end_line = _parse(data, offset, line, first_index, parent is not None)
 
         prefix = branch_ticket_prefix(meta.branch)
         if prefix:
@@ -476,7 +501,7 @@ class Ingester:
         return written
 
     def run(self, since: datetime | None = None, progress=None) -> dict:
-        found = list(iter_transcripts(self.projects_dir, since))
+        found = list(iter_all(self.projects_dir, self.codex_home, since))
         paths = [p for p in found if self.wanted(p)]
         self.learn_ticket_prefixes(paths)
         stats = {"files": len(paths), "skipped": len(found) - len(paths), "chunks": 0, "errors": 0}

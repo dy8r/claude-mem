@@ -20,9 +20,9 @@ from memd.claude_md import MARK_BEGIN, MARK_END
 from memd.claude_md import SECTION as CLAUDE_MD_SECTION
 
 LABEL = "com.claude-mem.memd"
-COMPONENTS = ["mcp", "hooks", "claude-md", "skill", "launchd"]
+COMPONENTS = ["mcp", "hooks", "claude-md", "skill", "launchd", "codex"]
 # Hooks go first so no session runs `mem` after the rest is gone; the store goes last, once memd is stopped.
-UNINSTALL_ORDER = ["hooks", "claude-md", "skill", "mcp", "launchd", "data"]
+UNINSTALL_ORDER = ["hooks", "codex", "claude-md", "skill", "mcp", "launchd", "data"]
 
 
 def claude_dir() -> Path:
@@ -71,6 +71,7 @@ def hook_config(mem_bin: str) -> dict:
         "UserPromptSubmit": [{"hooks": [h("prompt", timeout=3)]}],
         "PostToolUse": [{"matcher": "Edit|Write|MultiEdit|NotebookEdit", "hooks": [h("file-touched", **{"async": True})]}],
         "SessionEnd": [{"hooks": [h("session-end", timeout=1)]}],
+        "PreCompact": [{"matcher": "manual|auto", "hooks": [h("pre-compact", timeout=5)]}],
     }
 
 
@@ -205,12 +206,35 @@ def _skill_names() -> list[str]:
     return sorted(p.name for p in _skills_src().iterdir() if (p / "SKILL.md").exists())
 
 
-def install_skill(cfg, dry_run: bool) -> None:
+def _shipped(name: str) -> dict[str, str]:
+    """A skill as shipped: {relative path: text}, e.g. SKILL.md and agents/openai.yaml (read by Codex)."""
+    root = _skills_src() / name
+    return {str(p.relative_to(root)): p.read_text() for p in sorted(root.rglob("*")) if p.is_file()}
+
+
+def _install_skills(cfg, root: Path, dry_run: bool, label: str, backups: str) -> None:
     for name in _skill_names():
-        src = _skills_src() / name / "SKILL.md"
-        # Skill folders hold only SKILL.md: anything else there would be loaded or mistaken for your edits.
-        _write(claude_dir() / "skills" / name / "SKILL.md", src.read_text(), dry_run, f"skill {name}",
-               backup_into=cfg.home / "backups" / "skills" / name)
+        for rel, text in _shipped(name).items():
+            # Backups go outside the skill folder: anything left in it would be loaded or look like your edits.
+            _write(root / name / rel, text, dry_run, f"{label} {name}/{rel}",
+                   backup_into=cfg.home / "backups" / backups / name / Path(rel).parent)
+
+
+def _uninstall_skills(root: Path, dry_run: bool, label: str) -> None:
+    for name in _skill_names():
+        folder = root / name
+        if not folder.exists():
+            print(f"  {label} {name}: no {folder}")
+            continue
+        present = {str(p.relative_to(folder)): p for p in folder.rglob("*") if p.is_file()}
+        shipped = _shipped(name)
+        untouched = set(present) == set(shipped) and all(present[k].read_text() == v for k, v in shipped.items())
+        # An edited skill or extra files are yours: back them up rather than lose them.
+        _delete(folder, dry_run, f"{label} {name}", backup=not untouched)
+
+
+def install_skill(cfg, dry_run: bool) -> None:
+    _install_skills(cfg, claude_dir() / "skills", dry_run, "skill", "skills")
 
 
 def launchd_plist(cfg) -> bytes:
@@ -268,14 +292,156 @@ def _stop_agent(domain: str) -> None:
         time.sleep(0.1)
 
 
+# --- Codex -------------------------------------------------------------------------------------------------
+# The same server, hooks and skills, in Codex's places (keys from codex-rs at v0.165): a marked
+# [mcp_servers.mem] block in $CODEX_HOME/config.toml, $CODEX_HOME/hooks.json, a marked section in
+# $CODEX_HOME/AGENTS.md, and skills in ~/.agents/skills (the cross-agent location Codex reads).
+
+TOML_BEGIN = "# mem:begin (written by `mem install`)"
+TOML_END = "# mem:end"
+
+
+def codex_home() -> Path:
+    return Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
+
+
+def agents_skills_dir() -> Path:
+    return Path(os.environ.get("MEM_AGENTS_SKILLS_DIR", Path.home() / ".agents" / "skills"))
+
+
+def codex_detected() -> bool:
+    return codex_home().exists() or shutil.which("codex") is not None
+
+
+def codex_hook_config(mem_bin: str) -> dict:
+    def h(event_arg: str, **extra) -> dict:
+        return {"type": "command", "command": f"{mem_bin} hook {event_arg}", **extra}
+
+    return {
+        "SessionStart": [{"matcher": "startup|resume|clear|compact|fork",
+                          "hooks": [h("session-start", timeout=5, statusMessage="Loading memory")]}],
+        "UserPromptSubmit": [{"hooks": [h("prompt", timeout=3)]}],
+        "PostToolUse": [{"matcher": "apply_patch|Edit|Write", "hooks": [h("file-touched", **{"async": True})]}],
+        "SessionEnd": [{"hooks": [h("session-end", timeout=2)]}],
+        "PreCompact": [{"matcher": "manual|auto", "hooks": [h("pre-compact", timeout=5)]}],
+    }
+
+
+def _is_ours_codex(handler: dict) -> bool:
+    cmd = (handler.get("command") or "").strip()
+    return cmd.startswith("mem hook ") or "/mem hook " in cmd
+
+
+def merge_codex_hooks(current: dict, ours: dict) -> dict:
+    out = json.loads(json.dumps(current))
+    hooks = out.setdefault("hooks", {})
+    for event in list(hooks):
+        hooks[event] = [{**g, "hooks": [h for h in g.get("hooks", []) if not _is_ours_codex(h)]}
+                        for g in hooks[event]]
+        hooks[event] = [g for g in hooks[event] if g["hooks"]]
+    for event, groups in ours.items():
+        hooks.setdefault(event, []).extend(groups)
+    for event in [e for e, g in hooks.items() if not g]:
+        del hooks[event]
+    if not hooks and not ours:
+        del out["hooks"]
+    return out
+
+
+def strip_marked(text: str, begin: str, end: str) -> str | None:
+    if begin not in text:
+        return None
+    start = text.index(begin)
+    stop = text.find(end, start)
+    if stop == -1:
+        return None
+    before, after = text[:start].rstrip("\n"), text[stop + len(end):].lstrip("\n")
+    joined = before + ("\n\n" if before and after else "") + after
+    return joined.rstrip("\n") + "\n" if joined.strip() else ""
+
+
+def install_codex(cfg, dry_run: bool) -> None:
+    home = codex_home()
+    mem_bin = _bin("mem")
+    # 1. MCP server
+    toml_path = home / "config.toml"
+    text = toml_path.read_text() if toml_path.exists() else ""
+    if TOML_BEGIN in text:
+        print(f"  codex mcp: already in {toml_path}")
+    elif "[mcp_servers.mem]" in text:
+        print(f"  codex mcp: {toml_path} already has a [mcp_servers.mem] that mem install did not write; left alone")
+    else:
+        block = f'{TOML_BEGIN}\n[mcp_servers.mem]\nurl = "{cfg.base_url}/mcp"\nstartup_timeout_sec = 10\n{TOML_END}\n'
+        _write(toml_path, text.rstrip("\n") + ("\n\n" if text.strip() else "") + block, dry_run, "codex mcp")
+    # 2. hooks
+    hooks_path = home / "hooks.json"
+    current = json.loads(hooks_path.read_text()) if hooks_path.exists() else {}
+    _write(hooks_path, json.dumps(merge_codex_hooks(current, codex_hook_config(mem_bin)), indent=2) + "\n",
+           dry_run, "codex hooks")
+    # 3. AGENTS.md
+    md_path = home / "AGENTS.md"
+    md = md_path.read_text() if md_path.exists() else ""
+    if MARK_BEGIN in md:
+        print(f"  codex agents-md: section already present in {md_path}")
+    else:
+        _write(md_path, md.rstrip("\n") + ("\n\n" if md.strip() else "") + CLAUDE_MD_SECTION, dry_run, "codex agents-md")
+    # 4. skills
+    _install_skills(cfg, agents_skills_dir(), dry_run, "agents skill", "agents-skills")
+    if not dry_run:
+        print("  codex: open Codex and approve the new hooks once in /hooks (Codex asks before running new hooks)")
+
+
+def uninstall_codex(cfg, dry_run: bool) -> None:
+    home = codex_home()
+    toml_path = home / "config.toml"
+    if toml_path.exists() and (stripped := strip_marked(toml_path.read_text(), TOML_BEGIN, TOML_END)) is not None:
+        if dry_run:
+            print(f"  codex mcp: would remove the mem block from {toml_path}")
+        else:
+            bak = _backup(toml_path)
+            toml_path.write_text(stripped)
+            print(f"  codex mcp: removed the mem block from {toml_path} (backup {bak.name})")
+    else:
+        print("  codex mcp: no mem block")
+    hooks_path = home / "hooks.json"
+    if hooks_path.exists():
+        current = json.loads(hooks_path.read_text())
+        cleaned = merge_codex_hooks(current, {})
+        if cleaned == current:
+            print("  codex hooks: no mem hooks")
+        elif not cleaned:
+            _delete(hooks_path, dry_run, "codex hooks (it held only mem hooks)")
+        elif dry_run:
+            print(f"  codex hooks: would remove the mem handlers from {hooks_path}")
+        else:
+            bak = _backup(hooks_path)
+            hooks_path.write_text(json.dumps(cleaned, indent=2) + "\n")
+            print(f"  codex hooks: removed the mem handlers from {hooks_path} (backup {bak.name})")
+    else:
+        print("  codex hooks: none")
+    md_path = home / "AGENTS.md"
+    stripped = strip_marked(md_path.read_text(), MARK_BEGIN, MARK_END) if md_path.exists() else None
+    if stripped is None:
+        print("  codex agents-md: no mem section")
+    elif stripped == "":
+        _delete(md_path, dry_run, "codex agents-md (it held only the mem section)")
+    elif dry_run:
+        print(f"  codex agents-md: would cut the mem section out of {md_path}")
+    else:
+        bak = _backup(md_path)
+        md_path.write_text(stripped)
+        print(f"  codex agents-md: removed the mem section from {md_path} (backup {bak.name})")
+    _uninstall_skills(agents_skills_dir(), dry_run, "agents skill")
+
+
 INSTALLERS = {
     "mcp": install_mcp, "hooks": install_hooks, "claude-md": install_claude_md,
-    "skill": install_skill, "launchd": install_launchd,
+    "skill": install_skill, "launchd": install_launchd, "codex": install_codex,
 }
 
 
 def run(cfg, dry_run: bool = False, only: str | None = None) -> int:
-    chosen = only.split(",") if only else COMPONENTS
+    chosen = only.split(",") if only else [c for c in COMPONENTS if c != "codex" or codex_detected()]
     unknown = [c for c in chosen if c not in INSTALLERS]
     if unknown:
         print(f"mem install: unknown component(s) {unknown}; choose from {COMPONENTS}", file=sys.stderr)
@@ -283,6 +449,8 @@ def run(cfg, dry_run: bool = False, only: str | None = None) -> int:
     print("mem install" + (" (dry run, nothing written)" if dry_run else ""))
     for name in chosen:
         INSTALLERS[name](cfg, dry_run)
+    if not only and "codex" not in chosen:
+        print(f"  codex: not found ({codex_home()} missing); `mem install --only codex` sets it up anyway")
     return 0
 
 
@@ -328,16 +496,7 @@ def uninstall_claude_md(cfg, dry_run: bool) -> None:
 
 
 def uninstall_skill(cfg, dry_run: bool) -> None:
-    for name in _skill_names():
-        folder = claude_dir() / "skills" / name
-        if not folder.exists():
-            print(f"  skill {name}: no {folder}")
-            continue
-        shipped = (_skills_src() / name / "SKILL.md").read_text()
-        contents = sorted(p.name for p in folder.iterdir())
-        untouched = contents == ["SKILL.md"] and (folder / "SKILL.md").read_text() == shipped
-        # An edited skill or extra files are yours: back them up rather than lose them.
-        _delete(folder, dry_run, f"skill {name}", backup=not untouched)
+    _uninstall_skills(claude_dir() / "skills", dry_run, "skill")
 
 
 def uninstall_mcp(cfg, dry_run: bool) -> None:
@@ -411,7 +570,7 @@ def uninstall(cfg, dry_run: bool = False, purge: bool = False, only: str | None 
         return 2
     print("mem uninstall" + (" (dry run, nothing changed)" if dry_run else ""))
     steps = {
-        "hooks": uninstall_hooks, "claude-md": uninstall_claude_md, "skill": uninstall_skill,
+        "hooks": uninstall_hooks, "codex": uninstall_codex, "claude-md": uninstall_claude_md, "skill": uninstall_skill,
         "mcp": uninstall_mcp, "launchd": uninstall_launchd,
         "data": lambda c, d: uninstall_data(c, d, purge),
     }
@@ -448,6 +607,17 @@ def doctor(cfg) -> int:
     check("CLAUDE.md section", md.exists() and MARK_BEGIN in md.read_text())
     for name in _skill_names():
         check(f"skill {name}", (claude_dir() / "skills" / name / "SKILL.md").exists())
+    if codex_detected():
+        home = codex_home()
+        toml_text = (home / "config.toml").read_text() if (home / "config.toml").exists() else ""
+        check("codex: mcp server in config.toml", TOML_BEGIN in toml_text)
+        hooks_json = json.loads((home / "hooks.json").read_text()) if (home / "hooks.json").exists() else {}
+        check("codex: hooks.json", any(_is_ours_codex(h) for gs in hooks_json.get("hooks", {}).values()
+                                       for g in gs for h in g.get("hooks", [])))
+        agents_md = home / "AGENTS.md"
+        check("codex: AGENTS.md section", agents_md.exists() and MARK_BEGIN in agents_md.read_text())
+        check("codex: skills in ~/.agents/skills", all((agents_skills_dir() / n / "SKILL.md").exists()
+                                                      for n in _skill_names()))
     check("daemon answers", _daemon_up(cfg), cfg.base_url)
     check("store exists", cfg.db_path.exists(), str(cfg.db_path))
     return 0 if ok else 1

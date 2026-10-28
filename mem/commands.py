@@ -53,7 +53,7 @@ def cmd_index(cfg, args) -> int:
         )
 
     store = _store(cfg)
-    found = ingest.discover(cfg.projects_dir)
+    found = ingest.discover(cfg.projects_dir, cfg.codex_home if cfg.index_codex else None)
     indexed = _indexed_counts(store)
     known = found + [dict(r) for r in store.conn().execute("SELECT id, name, root_path FROM projects")]
     for pattern in sel.include + sel.exclude:
@@ -84,7 +84,8 @@ def cmd_index(cfg, args) -> int:
     for d in ingest.prune(store, sel):
         print(f"removed from the store: {d['name']} ({d['sessions']} sessions, {d['chunks']} chunks)")
     t0 = time.time()
-    ing = ingest.Ingester(store, cfg.projects_dir, cfg.ticket_prefixes, sel)
+    ing = ingest.Ingester(store, cfg.projects_dir, cfg.ticket_prefixes, sel,
+                          cfg.codex_home if cfg.index_codex else None)
     stats = ing.run(ingest.parse_since(args.since), progress=lambda m: print(m, file=sys.stderr))
     print(f"indexed: {stats['files']} transcripts, {stats['chunks']} chunks written, "
           f"{stats['skipped']} skipped (not selected), {stats['errors']} errors, {time.time() - t0:.1f}s")
