@@ -1,0 +1,29 @@
+[project]
+name = "claude-mem"
+version = "0.1.0"
+description = "Local memory layer for Claude Code: indexed transcripts, distilled notes, a live board, served over hooks and MCP."
+requires-python = ">=3.12"
+dependencies = [
+    "mcp>=2.3,<3",
+    "uvicorn>=0.30",
+]
+
+[project.scripts]
+mem = "mem.cli:main"
+memd = "memd.server:main"
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["memd", "mem"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"skills" = "mem/assets/skills"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

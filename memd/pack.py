@@ -1,0 +1,126 @@
+"""Hot pack assembly: the 3-8K tokens every session gets at start, built in priority order and cut from the bottom."""
+
+import math
+import os
+from datetime import datetime, timedelta, timezone
+from fnmatch import fnmatch
+
+from . import db, memory
+from .db import Store
+
+PROJECT_LAYER_TOKENS = 3000
+POLICY_WARN_TOKENS = 3000
+
+
+def tokens(text: str) -> int:
+    return len(text) // 4 + 1
+
+
+def _note_line(r) -> str:
+    body = " ".join(r["body"].split())
+    return f"- {r['title']} — {body} [mem:{r['id']}]" if body != r["title"] else f"- {r['title']} [mem:{r['id']}]"
+
+
+def _touching(files: list[str]) -> str:
+    if not files:
+        return ""
+    dirs = []
+    for f in files[-20:]:
+        d = os.path.dirname(f).replace(os.path.expanduser("~"), "~")
+        if d not in dirs:
+            dirs.append(d)
+    shown = [f"{d}/*" for d in dirs[-3:]]
+    return " · touching " + ", ".join(shown)
+
+
+def board_line(row: dict) -> str:
+    parts = [f"session {row['session_id'][:8]}"]
+    if row.get("worktree"):
+        parts.append(f"worktree {os.path.basename(row['worktree'])}")
+    if row.get("branch"):
+        parts.append(f"branch {row['branch']}")
+    if row.get("ticket"):
+        parts.append(f"ticket {row['ticket']}")
+    if row.get("pr"):
+        parts.append(f"PR {row['pr']}")
+    line = " · ".join(parts)
+    if row.get("task"):
+        line += f" · {row['task']}"
+    return "- " + line + _touching(row.get("files") or [])
+
+
+def build(store: Store, project_id: str | None, session_id: str | None = None, budget_tokens: int = 8000,
+          project_name: str | None = None) -> str:
+    conn = store.conn()
+    sections: list[str] = []
+    header = (
+        "Memory: call mcp__mem__search for past decisions and earlier sessions, mcp__mem__board for sibling "
+        "sessions, mcp__mem__remember to save a preference the user confirms. Cite notes as [mem:<id>]."
+    )
+    if session_id:
+        header += f" This session's id: {session_id}."
+    sections.append(header)
+
+    # 2. policy: global first, then this project's
+    policy = conn.execute(
+        """SELECT * FROM notes WHERE status = 'active' AND kind = 'policy' AND (scope = 'global' OR project_id = ?)
+           ORDER BY CASE WHEN scope = 'global' THEN 0 ELSE 1 END, created_at""",
+        (project_id,),
+    ).fetchall()
+    if policy:
+        sections.append("## Your standing preferences\n" + "\n".join(_note_line(r) for r in policy))
+
+    board_rows = memory.board(store, project_id, exclude_session=session_id) if project_id else []
+    mine = [r for r in memory.board(store, project_id) if r["session_id"] == session_id] if project_id else []
+    board_files = [f for r in board_rows + mine for f in r["files"]]
+
+    # 3. project pack: facts and gotchas by confidence x recency, path gotchas for files in play first
+    if project_id:
+        facts = conn.execute(
+            """SELECT * FROM notes WHERE status = 'active' AND kind IN ('project_fact', 'gotcha') AND project_id = ?""",
+            (project_id,),
+        ).fetchall()
+        now = datetime.now(timezone.utc)
+
+        def rank(r):
+            seen = db.parse_iso(r["last_seen_at"] or r["created_at"]) or now
+            recency = math.pow(0.5, max(0.0, (now - seen).days) / 90)
+            hot = r["scope"].startswith("path:") and any(fnmatch(f, "*" + r["scope"][5:]) for f in board_files)
+            return (0 if hot else 1, -(r["confidence"] * recency))
+
+        lines, used = [], 0
+        for r in sorted(facts, key=rank):
+            line = _note_line(r)
+            if used + tokens(line) > PROJECT_LAYER_TOKENS:
+                break
+            lines.append(line)
+            used += tokens(line)
+        if lines:
+            sections.append(f"## Project: {project_name or project_id}\n" + "\n".join(lines))
+
+    # 4. the board: siblings in this project
+    if board_rows:
+        sections.append("## Other live sessions in this project\n" + "\n".join(board_line(r) for r in board_rows))
+
+    # 5. the last digest here, if fresh
+    if project_id:
+        cutoff = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat().replace("+00:00", "Z")
+        digest = conn.execute(
+            """SELECT * FROM notes WHERE status = 'active' AND kind = 'digest' AND project_id = ? AND created_at >= ?
+               ORDER BY created_at DESC LIMIT 1""",
+            (project_id, cutoff),
+        ).fetchone()
+        if digest:
+            sections.append(f"## Last session here\n{digest['title']} — {digest['body']} [mem:{digest['id']}]")
+
+    out, used = [], 0
+    for s in sections:
+        t = tokens(s)
+        if used + t > budget_tokens:
+            remaining = (budget_tokens - used) * 4
+            if remaining > 200:
+                out.append(s[:remaining].rsplit("\n", 1)[0] + "\n[memory pack truncated]")
+            break
+        out.append(s)
+        used += t
+    return "\n\n".join(out)
