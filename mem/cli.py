@@ -20,6 +20,8 @@ def _base_url() -> str:
 
 
 def hook(event: str) -> int:
+    if os.environ.get("MEM_DISTILLER"):
+        return 0  # memd's own `claude -p` runs must not register, or digest themselves
     try:
         payload = json.loads(sys.stdin.read() or "{}")
         if os.environ.get("CLAUDE_PROJECT_DIR"):

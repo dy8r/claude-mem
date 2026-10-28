@@ -16,20 +16,10 @@ import time
 import urllib.request
 from pathlib import Path
 
-LABEL = "com.claude-mem.memd"
-MARK_BEGIN = "<!-- mem:begin (written by `mem install`) -->"
-MARK_END = "<!-- mem:end -->"
-CLAUDE_MD_SECTION = f"""{MARK_BEGIN}
-## Memory
-A memory server (`mem`) holds past sessions and decisions. The session-start block above it is the short version.
-Search it before asking me to re-explain anything; cite notes as [mem:<id>].
-Propose remembering preferences I state; never write policy without my approval.
-Check the board before touching files another session may hold.
+from memd.claude_md import MARK_BEGIN, MARK_END
+from memd.claude_md import SECTION as CLAUDE_MD_SECTION
 
-## Memory (managed)
-<!-- policy notes mirrored here by /mem-review; edit through the review loop -->
-{MARK_END}
-"""
+LABEL = "com.claude-mem.memd"
 COMPONENTS = ["mcp", "hooks", "claude-md", "skill", "launchd"]
 # Hooks go first so no session runs `mem` after the rest is gone; the store goes last, once memd is stopped.
 UNINSTALL_ORDER = ["hooks", "claude-md", "skill", "mcp", "launchd", "data"]
@@ -122,14 +112,17 @@ def strip_claude_md(text: str) -> str | None:
     return joined.rstrip("\n") + "\n" if joined.strip() else ""
 
 
-def _backup(path: Path) -> Path | None:
+def _backup(path: Path, into: Path | None = None) -> Path | None:
+    """Copy `path` to <name>.bak-<timestamp>, beside it or in `into`."""
     if not path.exists():
         return None
     stamp = time.strftime("%Y%m%d%H%M%S")
-    dest = path.with_name(f"{path.name}.bak-{stamp}")
+    folder = into or path.parent
+    folder.mkdir(parents=True, exist_ok=True)
+    dest = folder / f"{path.name}.bak-{stamp}"
     n = 1
     while dest.exists():  # never overwrite an earlier backup, even within the same second
-        dest = path.with_name(f"{path.name}.bak-{stamp}-{n}")
+        dest = folder / f"{path.name}.bak-{stamp}-{n}"
         n += 1
     if path.is_dir():
         shutil.copytree(path, dest)
@@ -138,7 +131,7 @@ def _backup(path: Path) -> Path | None:
     return dest
 
 
-def _write(path: Path, text: str, dry_run: bool, what: str) -> None:
+def _write(path: Path, text: str, dry_run: bool, what: str, backup_into: Path | None = None) -> None:
     if path.exists() and path.read_text() == text:
         print(f"  {what}: {path} already up to date")
         return
@@ -146,9 +139,9 @@ def _write(path: Path, text: str, dry_run: bool, what: str) -> None:
         print(f"  {what}: would write {path}")
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    bak = _backup(path)
+    bak = _backup(path, backup_into)
     path.write_text(text)
-    print(f"  {what}: wrote {path}" + (f" (backup {bak.name})" if bak else ""))
+    print(f"  {what}: wrote {path}" + (f" (backup {bak})" if bak and backup_into else f" (backup {bak.name})" if bak else ""))
 
 
 def _delete(path: Path, dry_run: bool, what: str, backup: bool = True) -> None:
@@ -207,9 +200,16 @@ def _skills_src() -> Path:
     raise SystemExit("mem install: skills/ not found next to the package")
 
 
+def _skill_names() -> list[str]:
+    return sorted(p.name for p in _skills_src().iterdir() if (p / "SKILL.md").exists())
+
+
 def install_skill(cfg, dry_run: bool) -> None:
-    src = _skills_src() / "memory" / "SKILL.md"
-    _write(claude_dir() / "skills" / "memory" / "SKILL.md", src.read_text(), dry_run, "skill")
+    for name in _skill_names():
+        src = _skills_src() / name / "SKILL.md"
+        # Skill folders hold only SKILL.md: anything else there would be loaded or mistaken for your edits.
+        _write(claude_dir() / "skills" / name / "SKILL.md", src.read_text(), dry_run, f"skill {name}",
+               backup_into=cfg.home / "backups" / "skills" / name)
 
 
 def launchd_plist(cfg) -> bytes:
@@ -312,15 +312,16 @@ def uninstall_claude_md(cfg, dry_run: bool) -> None:
 
 
 def uninstall_skill(cfg, dry_run: bool) -> None:
-    folder = claude_dir() / "skills" / "memory"
-    if not folder.exists():
-        print(f"  skill: no {folder}")
-        return
-    shipped = (_skills_src() / "memory" / "SKILL.md").read_text()
-    contents = sorted(p.name for p in folder.iterdir())
-    untouched = contents == ["SKILL.md"] and (folder / "SKILL.md").read_text() == shipped
-    # An edited skill or extra files are yours: back them up rather than lose them.
-    _delete(folder, dry_run, "skill", backup=not untouched)
+    for name in _skill_names():
+        folder = claude_dir() / "skills" / name
+        if not folder.exists():
+            print(f"  skill {name}: no {folder}")
+            continue
+        shipped = (_skills_src() / name / "SKILL.md").read_text()
+        contents = sorted(p.name for p in folder.iterdir())
+        untouched = contents == ["SKILL.md"] and (folder / "SKILL.md").read_text() == shipped
+        # An edited skill or extra files are yours: back them up rather than lose them.
+        _delete(folder, dry_run, f"skill {name}", backup=not untouched)
 
 
 def uninstall_mcp(cfg, dry_run: bool) -> None:
@@ -429,7 +430,8 @@ def doctor(cfg) -> int:
         check(f"hook {event}", present)
     md = claude_dir() / "CLAUDE.md"
     check("CLAUDE.md section", md.exists() and MARK_BEGIN in md.read_text())
-    check("memory skill", (claude_dir() / "skills" / "memory" / "SKILL.md").exists())
+    for name in _skill_names():
+        check(f"skill {name}", (claude_dir() / "skills" / name / "SKILL.md").exists())
     check("daemon answers", _daemon_up(cfg), cfg.base_url)
     check("store exists", cfg.db_path.exists(), str(cfg.db_path))
     return 0 if ok else 1

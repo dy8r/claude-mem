@@ -9,7 +9,7 @@ A local memory layer for Claude Code, built from the [design doc](https://claude
 | 0 · backfill and search | Done. 318 transcripts index in about 9 s; ledger search returns the right turn in about 0.1 s. |
 | 1 · daemon, MCP, hot pack | Done. `context`, `search`, `get` plus `remember`, `board`, `claim`, `sessions`. The pack is built at SessionStart in about 60 ms. |
 | 2 · live ingestion and board | Mostly done. The tail polls every 10 s. Board hooks (prompt heartbeat, file tracking, session end) and the `memory` skill are in. SubagentStop and PreCompact are stubs and not installed. |
-| 3 · digest and review | Not started. Needs `review_queue` decisions, `/mem-review`, mirroring and the correction scan. |
+| 3 · digest and review | Done. Sessions save themselves in the app (`/mem-save`, `/mem-distill`). Rules you state become proposals for `/mem-review`, and approved global ones are mirrored into `~/.claude/CLAUDE.md`. A background `claude -p` path is optional. |
 | 4 · debrief and consolidation | Not started. |
 | 5 · embeddings and recall | Not started. The vector term is zero and `UserPromptSubmit` is async. |
 | 6 · orchestrator | Not started. |
@@ -26,6 +26,16 @@ mem doctor
 ```
 
 `mem install` registers the MCP server (user scope) and merges four hooks into `~/.claude/settings.json`, keeping your other hooks. It also appends the Memory section to `~/.claude/CLAUDE.md`, copies `skills/memory` and loads a launchd agent that keeps `memd` running. It backs up every file before it writes. `--only hooks,skill` limits it to the parts you name.
+
+## Saving sessions to memory
+
+Raw transcripts are searchable as soon as they're indexed. Turning a session into notes (a digest, decisions, failed attempts, gotchas, and proposed rules) is done by Claude Code itself, in the app, through the `mem` tools. No API key or extra login is needed.
+
+- **The session you're in:** say "save this to memory", or run `/mem-save`. The session reads the rules and a numbered index of its own prompts (`distill_input`), then writes what it kept (`save_digest`). Every note cites the turns it came from.
+- **Past sessions:** run `/mem-distill`, optionally with a project, a date or a count. It finds sessions not yet saved and hands batches to subagents, so the transcripts stay out of your conversation.
+- **Review:** `/mem-review`, or `mem review` in a terminal. Preferences and project facts change only when you approve them. Approved global preferences go under "Memory (managed)" in `~/.claude/CLAUDE.md`, backed up first. A rejected rule is never proposed again.
+
+**Optional, off by default:** `background_distill = true` in `~/.claude-mem/config.toml` makes memd distill every finished session on its own, with one headless `claude -p` call. That needs the `claude` CLI logged in. `mem distill --dry-run` shows what it would run and how many tokens.
 
 ## Choosing projects
 

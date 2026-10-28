@@ -61,9 +61,14 @@ def build(store: Store, project_id: str | None, session_id: str | None = None, b
         header += f" This session's id: {session_id}."
     sections.append(header)
 
-    # 2. policy: global first, then this project's
+    waiting = conn.execute("SELECT COUNT(*) FROM review_queue WHERE decided_at IS NULL").fetchone()[0]
+    if waiting:
+        sections[0] += f" {waiting} memory proposal(s) wait for the user's approval in /mem-review."
+
+    # 2. policy: global first, then this project's. Notes mirrored into CLAUDE.md are already in context.
     policy = conn.execute(
-        """SELECT * FROM notes WHERE status = 'active' AND kind = 'policy' AND (scope = 'global' OR project_id = ?)
+        """SELECT * FROM notes WHERE status = 'active' AND kind = 'policy' AND mirrored_to IS NULL
+           AND (scope = 'global' OR project_id = ?)
            ORDER BY CASE WHEN scope = 'global' THEN 0 ELSE 1 END, created_at""",
         (project_id,),
     ).fetchall()

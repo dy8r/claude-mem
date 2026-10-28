@@ -24,6 +24,7 @@ packages = ["memd", "mem"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "skills" = "mem/assets/skills"
+"prompts" = "memd/assets/prompts"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

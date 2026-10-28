@@ -1,6 +1,7 @@
 """Operations behind the MCP tools and the CLI. Every function takes a Store and returns plain JSON-able data."""
 
 import json
+import re
 from datetime import datetime, timedelta, timezone
 
 from . import db, search
@@ -22,12 +23,31 @@ def _scope_project(scope: str, project: str | None) -> str | None:
     return project
 
 
+def normalise_title(title: str) -> str:
+    return " ".join(re.sub(r"[^\w\s]", " ", title.lower()).split())
+
+
+def _same_note(conn, kind: str, project_id: str | None, scope: str, title: str):
+    """An earlier note stating the same thing: same kind, same place, same title once normalised."""
+    key = normalise_title(title)
+    rows = conn.execute(
+        """SELECT * FROM notes WHERE kind = ? AND scope = ? AND COALESCE(project_id, '') = COALESCE(?, '')
+           AND status IN ('active', 'proposed', 'tombstone') ORDER BY created_at DESC""",
+        (kind, scope, project_id),
+    ).fetchall()
+    return next((r for r in rows if normalise_title(r["title"]) == key), None)
+
+
 def remember(store: Store, kind: str, title: str, body: str, scope: str = "global", project: str | None = None,
              tags: list[str] | None = None, entities: list[str] | None = None, confidence: float | None = None,
              source_session_id: str | None = None, source_chunk_ids: list[int] | None = None,
-             typed_by_user: bool = False) -> dict:
+             typed_by_user: bool = False, retro: dict | None = None, restate: bool = False) -> dict:
     """Write a note. Policy and project facts from a session become proposals; only the user's own CLI
-    seeding (typed_by_user) writes them active. Every other kind needs provenance."""
+    seeding (typed_by_user) writes them active. Every other kind needs provenance.
+
+    With restate=True (the distiller), a note that repeats an earlier one is not written again: an active
+    note gains confidence (+0.1, up to 0.95) and the new sources; a proposal already waiting, or one the user
+    rejected (tombstone), is left alone so it is never raised twice."""
     if kind not in NOTE_KINDS:
         raise MemError(f"kind must be one of {sorted(NOTE_KINDS)}")
     if not title.strip() or not body.strip():
@@ -40,33 +60,120 @@ def remember(store: Store, kind: str, title: str, body: str, scope: str = "globa
         raise MemError("a note needs a source: pass the session it came from")
 
     gated = kind in GATED_KINDS and not typed_by_user
-    note_id = db.ulid()
+    project_id = _scope_project(scope, project)
     now = db.now_iso()
+    if restate and kind != "digest":
+        same = _same_note(store.conn(), kind, project_id, scope, title)
+        if same is not None:
+            if same["status"] != "active":
+                return {"id": same["id"], "status": same["status"], "restated": True,
+                        "summary": f"already {same['status']}; not raised again"}
+            sources = sorted(set(json.loads(same["source_chunk_ids"] or "[]")) | set(source_chunk_ids or []))
+            with store.write() as w:
+                w.execute(
+                    "UPDATE notes SET confidence = MIN(0.95, confidence + 0.1), last_seen_at = ?, source_chunk_ids = ? WHERE id = ?",
+                    (now, json.dumps(sources), same["id"]),
+                )
+            return {"id": same["id"], "status": "active", "restated": True, "summary": "restated; confidence raised"}
+
+    note_id = db.ulid()
     source = "user" if typed_by_user else source_session_id
     with store.write() as w:
         w.execute(
             """INSERT INTO notes(id, kind, scope, project_id, title, body, tags, confidence, status,
                  source_session_id, source_chunk_ids, created_at, valid_from, last_seen_at)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (note_id, kind, scope, _scope_project(scope, project), title.strip(), body.strip(),
+            (note_id, kind, scope, project_id, title.strip(), body.strip(),
              json.dumps(tags or []), confidence if confidence is not None else (1.0 if typed_by_user else 0.6),
              "proposed" if gated else "active", source, json.dumps(source_chunk_ids or []), now, now, now),
         )
-        for ent in entities or []:
-            ekind, _, name = ent.partition(":")
-            w.execute("INSERT OR IGNORE INTO entities(id, kind, name) VALUES (?, ?, ?)", (ent, ekind, name or ent))
-            w.execute("INSERT OR IGNORE INTO note_entities(note_id, entity_id) VALUES (?, ?)", (note_id, ent))
+        _link_entities(w, note_id, entities)
         if gated:
-            proposal_id = db.ulid()
-            w.execute(
-                """INSERT INTO review_queue(id, proposed_note_id, action, problem, fix, where_, created_at)
-                   VALUES (?, ?, 'add', ?, ?, ?, ?)""",
-                (proposal_id, note_id, f"Remember: {title.strip()}", body.strip(),
-                 "~/.claude/CLAUDE.md" if kind == "policy" else scope, now),
-            )
+            retro = retro or {}
+            proposal_id = _queue(w, note_id, "add", retro.get("problem") or f"Remember: {title.strip()}",
+                                 retro.get("cause"), retro.get("fix") or body.strip(),
+                                 retro.get("where") or ("~/.claude/CLAUDE.md" if kind == "policy" else scope))
             return {"proposal_id": proposal_id, "note_id": note_id, "status": "proposed",
                     "summary": f"Proposed {kind} note; it waits in /mem-review before any session sees it."}
     return {"id": note_id, "cite": f"[mem:{note_id}]", "status": "active", "summary": f"Saved {kind} note {note_id}."}
+
+
+def _link_entities(w, note_id: str, entities: list[str] | None) -> None:
+    for ent in entities or []:
+        if not isinstance(ent, str) or not ent.strip():
+            continue
+        ekind, _, name = ent.partition(":")
+        w.execute("INSERT OR IGNORE INTO entities(id, kind, name) VALUES (?, ?, ?)", (ent, ekind, name or ent))
+        w.execute("INSERT OR IGNORE INTO note_entities(note_id, entity_id) VALUES (?, ?)", (note_id, ent))
+
+
+def _queue(w, note_id: str, action: str, problem, cause, fix, where, decided: str | None = None) -> str:
+    rid = db.ulid()
+    now = db.now_iso()
+    w.execute(
+        """INSERT INTO review_queue(id, proposed_note_id, action, problem, cause, fix, where_, created_at,
+             decided_at, decision) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (rid, note_id, action, problem, cause, fix, where, now, now if decided else None, decided),
+    )
+    return rid
+
+
+def _note(conn, note_id: str):
+    row = conn.execute("SELECT * FROM notes WHERE id = ?", (note_id,)).fetchone()
+    if row is None:
+        raise MemError(f"no note {note_id}")
+    return row
+
+
+def supersede(store: Store, old_id: str, title: str, body: str, session_id: str | None = None,
+              typed_by_user: bool = False) -> dict:
+    """A fact changed: write the new note and link it to the old one. Policy and project facts are only
+    proposed; the swap happens when the user approves it in /mem-review."""
+    old = _note(store.conn(), old_id)
+    if old["status"] != "active":
+        raise MemError(f"note {old_id} is {old['status']}, not active")
+    if len(body) > MAX_BODY_CHARS:
+        raise MemError(f"body must be under {MAX_BODY_CHARS} chars")
+    if not typed_by_user and not session_id:
+        raise MemError("pass the session this change comes from")
+    gated = old["kind"] in GATED_KINDS and not typed_by_user
+    new_id, now = db.ulid(), db.now_iso()
+    with store.write() as w:
+        w.execute(
+            """INSERT INTO notes(id, kind, scope, project_id, title, body, tags, confidence, status, supersedes,
+                 source_session_id, source_chunk_ids, created_at, valid_from, last_seen_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?)""",
+            (new_id, old["kind"], old["scope"], old["project_id"], title.strip(), body.strip(), old["tags"],
+             1.0 if typed_by_user else 0.6, "proposed" if gated else "active", old_id,
+             "user" if typed_by_user else session_id, now, now, now),
+        )
+        if gated:
+            rid = _queue(w, new_id, "supersede", f"Replace: {old['title']}", None, body.strip(),
+                         "~/.claude/CLAUDE.md" if old["kind"] == "policy" else old["scope"])
+            return {"proposal_id": rid, "note_id": new_id, "status": "proposed",
+                    "summary": "Proposed the replacement; it waits in /mem-review."}
+        w.execute("UPDATE notes SET status = 'superseded', superseded_by = ? WHERE id = ?", (new_id, old_id))
+    return {"id": new_id, "cite": f"[mem:{new_id}]", "status": "active", "supersedes": old_id,
+            "summary": f"{old_id} superseded by {new_id}"}
+
+
+def forget(store: Store, note_id: str, reason: str, session_id: str | None = None,
+           typed_by_user: bool = False) -> dict:
+    """Tombstone a note so it is never surfaced again; nothing is deleted and the ledger keeps its source.
+    Policy and project facts are only proposed for retirement."""
+    note = _note(store.conn(), note_id)
+    if note["status"] in ("tombstone", "superseded"):
+        return {"ok": True, "summary": f"{note_id} is already {note['status']}"}
+    gated = note["kind"] in GATED_KINDS and note["status"] == "active" and not typed_by_user
+    with store.write() as w:
+        if gated:
+            rid = _queue(w, note_id, "retire", f"Forget: {note['title']}", reason, None,
+                         "~/.claude/CLAUDE.md" if note["kind"] == "policy" else note["scope"])
+            return {"proposal_id": rid, "status": "proposed", "summary": "Retirement proposed; it waits in /mem-review."}
+        w.execute("UPDATE notes SET status = 'tombstone', last_seen_at = ? WHERE id = ?", (db.now_iso(), note_id))
+        _queue(w, note_id, "retire", f"Forget: {note['title']}", reason, None, note["scope"],
+               decided="approved")
+    return {"ok": True, "summary": f"{note_id} will not be surfaced again"}
 
 
 def get(store: Store, id: str, with_source: bool = True) -> dict:
@@ -182,11 +289,20 @@ def claim(store: Store, session_id: str, task: str, worktree: str | None = None,
     return {"ok": True, "summary": f"claimed: {task}"}
 
 
-def sessions(store: Store, project: str | None = None, since: str | None = None, limit: int = 10) -> list[dict]:
+def sessions(store: Store, project: str | None = None, since: str | None = None, limit: int = 10,
+             undistilled_min_prompts: int | None = None) -> list[dict]:
+    """Recent top-level sessions. With undistilled_min_prompts, only those with at least that many prompts
+    and turns not yet saved to memory."""
     args: list = []
-    sql = """SELECT s.*, p.name AS project_name, n.title AS digest_title FROM sessions s
+    sql = """SELECT s.*, p.name AS project_name, n.title AS digest_title,
+                    (SELECT COUNT(*) FROM chunks c WHERE c.session_id = s.id AND c.role = 'user') AS prompts
+             FROM sessions s
              LEFT JOIN projects p ON p.id = s.project_id LEFT JOIN notes n ON n.id = s.digest_note_id
              WHERE s.parent_session_id IS NULL"""
+    if undistilled_min_prompts is not None:
+        sql += """ AND (s.digested_turn IS NULL OR s.digested_turn < (SELECT MAX(turn_index) FROM chunks c WHERE c.session_id = s.id))
+                   AND (SELECT COUNT(*) FROM chunks c WHERE c.session_id = s.id AND c.role = 'user') >= ?"""
+        args.append(undistilled_min_prompts)
     if project:
         sql += " AND s.project_id = ?"
         args.append(project)
@@ -194,11 +310,12 @@ def sessions(store: Store, project: str | None = None, since: str | None = None,
         sql += " AND s.started_at >= ?"
         args.append(since)
     sql += " ORDER BY s.started_at DESC LIMIT ?"
-    args.append(max(1, min(limit, 50)))
+    args.append(max(1, min(limit, 200)))
     out = []
     for s in store.conn().execute(sql, args).fetchall():
         d = _session_dict(s)
         d["digest_title"] = s["digest_title"]
+        d["prompts"] = s["prompts"]
         out.append(d)
     return out
 

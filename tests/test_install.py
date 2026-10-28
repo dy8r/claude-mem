@@ -135,3 +135,14 @@ def test_launchd_plist_removed(sandbox, tmp_path):
 
 def test_unknown_component_is_rejected(sandbox):
     assert install.uninstall(config.load(), only="hooks,everything") == 2
+
+
+def test_skill_update_keeps_backups_out_of_the_skill_folder(sandbox):
+    cfg = config.load()
+    install.run(cfg, only="skill")
+    (sandbox / "skills" / "memory" / "SKILL.md").write_text("older shipped version")
+    install.run(cfg, only="skill")
+    assert _files(sandbox / "skills" / "memory") == ["SKILL.md"]
+    assert list((cfg.home / "backups" / "skills" / "memory").iterdir())
+    install.uninstall(cfg, only="skill")
+    assert not [p for p in (sandbox / "skills").iterdir() if p.name.startswith("memory")]  # deleted, not kept as edited

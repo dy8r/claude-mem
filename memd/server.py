@@ -10,17 +10,18 @@ import logging
 import sys
 import threading
 import time
+from pathlib import Path
 from typing import Annotated, Literal
 
 import uvicorn
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
-from pydantic import Field
+from pydantic import BaseModel, Field
 from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse, Response
 
-from . import config, db, hooks, ingest, memory, pack, projects, search
+from . import config, db, distill, hooks, ingest, jobs, memory, pack, projects, review, search
 from .db import Store
 
 log = logging.getLogger("memd")
@@ -38,12 +39,41 @@ def _readable_errors(fn):
     def wrapper(*args, **kwargs):
         try:
             return fn(*args, **kwargs)
-        except (memory.MemError, ValueError) as exc:
+        except (memory.MemError, distill.DistillError, ValueError) as exc:
             raise ToolError(str(exc)) from exc
     return wrapper
 
 
-def build_app(cfg: config.Config, store: Store, live: config.Live | None = None):
+class Item(BaseModel):
+    title: str
+    body: str
+    source_turns: list[int]
+    entities: list[str] = []
+
+
+class Gotcha(Item):
+    paths: list[str] = []
+
+
+class Digest(BaseModel):
+    title: str
+    body: str
+    source_turns: list[int]
+
+
+class Proposal(BaseModel):
+    kind: Literal["policy", "project_fact"]
+    scope: Literal["global", "project"]
+    title: str
+    body: str
+    problem: str
+    cause: str
+    fix: str
+    where: str
+    source_turns: list[int]
+
+
+def build_app(cfg: config.Config, store: Store, live: config.Live | None = None, worker=None):
     live = live or config.Live(cfg)
     mcp = MCPServer("mem", instructions=INSTRUCTIONS)
     _tool = mcp.tool
@@ -138,11 +168,90 @@ def build_app(cfg: config.Config, store: Store, live: config.Live | None = None)
               ticket: str | None = None, pr: str | None = None) -> dict:
         return memory.claim(store, session_id, task, worktree, branch, ticket, pr)
 
-    @tool(name="sessions", description="Recent sessions with their titles, branches and PRs. Use when asked what happened lately in a repo.")
+    @tool(name="supersede", description=(
+        "A remembered fact has changed and the user confirmed the old one is wrong: write the new version, linked "
+        "to the old. Policy and project facts come back as a proposal for /mem-review."))
+    def supersede(old_id: str, title: str, body: str, session_id: str) -> dict:
+        return memory.supersede(store, old_id, title, body, session_id)
+
+    @tool(name="forget", description=(
+        "The user says a note is wrong or should not be surfaced: tombstone it (nothing is deleted). Policy and "
+        "project facts come back as a proposal for /mem-review."))
+    def forget(id: str, reason: str, session_id: str) -> dict:
+        return memory.forget(store, id, reason, session_id)
+
+    @tool(name="review", description=(
+        "The review queue for durable memory. Use only from /mem-review or when the user explicitly asks to "
+        "approve or reject a proposal. action='list' returns pending proposals; action='decide' applies the user's "
+        "decision (approve, edit with edited_title/edited_body, or reject) to one proposal id."))
+    def review_tool(action: Literal["list", "decide"], id: str | None = None,
+                    decision: Literal["approve", "edit", "reject"] | None = None,
+                    edited_title: str | None = None, edited_body: str | None = None) -> dict:
+        if action == "list":
+            rows = review.pending(store)
+            return {"rows": rows, "summary": f"{len(rows)} proposals waiting"}
+        if not id or not decision:
+            raise ValueError("decide needs id and decision")
+        return review.decide(store, id, decision, edited_title, edited_body)
+
+    @tool(name="sessions", description=(
+        "Recent sessions with their titles, branches and PRs. Use when asked what happened lately in a repo. "
+        "undistilled=true lists only sessions whose notes have not been written yet (for /mem-distill)."))
     def sessions(project: str | None = None, since: str | None = None,
-                 limit: Annotated[int, Field(ge=1, le=50)] = 10) -> dict:
-        rows = memory.sessions(store, memory.resolve_project_arg(store, project), since, limit)
+                 limit: Annotated[int, Field(ge=1, le=200)] = 10, undistilled: bool = False) -> dict:
+        rows = memory.sessions(store, memory.resolve_project_arg(store, project), since, limit,
+                               undistilled_min_prompts=live.get().distill_min_user_turns if undistilled else None)
         return {"rows": rows, "summary": search.summary(rows, "sessions", "started_at")}
+
+    def _fresh(session_id: str) -> None:
+        """Index the newest lines of a session's transcript first: it may be the session calling right now."""
+        row = store.conn().execute("SELECT transcript_path FROM sessions WHERE id = ?", (session_id,)).fetchone()
+        if row is None:
+            raise memory.MemError(f"no session {session_id}; check the id in the memory block at session start")
+        current = live.get()
+        if row["transcript_path"] and Path(row["transcript_path"]).exists():
+            ingest.Ingester(store, current.projects_dir, current.ticket_prefixes,
+                            projects.Selection.from_config(current)).ingest_file(Path(row["transcript_path"]))
+
+    @tool(name="distill_input", description=(
+        "Step 1 of saving a session to memory (/mem-save, /mem-distill). Returns the rules for what to save and the "
+        "session's numbered turns. mode='index' (for the session you are in: you already have the conversation) "
+        "returns one line per turn so you can cite turn numbers; mode='full' (for a past session) returns the turns' "
+        "text. Then call save_digest."))
+    def distill_input(session_id: str, mode: Literal["index", "full"] = "full") -> dict:
+        _fresh(session_id)
+        sess = memory.get(store, f"session:{session_id}")["rows"][0]
+        out = {"instructions": distill.instructions(),
+               "session": {k: sess.get(k) for k in ("id", "project", "title", "branch", "pr", "started_at")}}
+        done = store.conn().execute("SELECT digested_turn FROM sessions WHERE id = ?", (session_id,)).fetchone()[0]
+        out["already_saved_through_turn"] = done
+        if mode == "index":
+            out["turns"] = distill.session_index(store, session_id)
+        else:
+            text, info = distill.session_input(store, session_id, None, max_chars=distill.IN_APP_MAX_CHARS)
+            out["text"], out["turn_numbers"] = text, info["turns"]
+        out["summary"] = "Follow the instructions, then call save_digest with this session_id."
+        return out
+
+    @tool(name="save_digest", description=(
+        "Step 2 of saving a session to memory: write what distill_input's rules ask for. Every item cites the turn "
+        "numbers it comes from (source_turns); items citing no real turn are dropped. decisions, attempts and gotchas "
+        "are saved at once; proposals (policy, project_fact) wait for the user in /mem-review. Empty lists are fine."))
+    def save_digest(session_id: str, digest: Digest, decisions: list[Item] | None = None,
+                    attempts: list[Item] | None = None, gotchas: list[Gotcha] | None = None,
+                    proposals: list[Proposal] | None = None) -> dict:
+        _fresh(session_id)
+        out = {"digest": digest.model_dump(),
+               "decisions": [i.model_dump() for i in decisions or []],
+               "attempts": [i.model_dump() for i in attempts or []],
+               "gotchas": [i.model_dump() for i in gotchas or []],
+               "proposals": [i.model_dump() for i in proposals or []]}
+        counts = distill.save(store, session_id, out)
+        waiting = len(review.pending(store))
+        saved = ", ".join(f"{v} {k}" for k, v in counts.items() if v and k != "dropped")
+        return {**counts, "summary": f"saved {saved or 'nothing new'}"
+                + (f"; {counts['dropped']} dropped (no valid source_turns)" if counts["dropped"] else "")
+                + (f"; {waiting} proposal(s) wait in /mem-review" if waiting else "")}
 
     def _local_only(request: Request) -> bool:
         host = (request.headers.get("host") or "").split(":")[0]
@@ -161,10 +270,19 @@ def build_app(cfg: config.Config, store: Store, live: config.Live | None = None)
             current = live.get()
             text = hooks.handle(store, event, payload, current.pack_budget_tokens,
                                 projects.Selection.from_config(current))
+            if event == "session-end" and current.background_distill:
+                _queue_digest(payload.get("session_id"))
         except Exception:
             log.exception("hook %s failed", event)
             text = ""
         return PlainTextResponse(text)
+
+    def _queue_digest(session_id: str | None) -> None:
+        # Only sessions the selection let in are in the store; the worker does the model call later.
+        if session_id and store.conn().execute(
+                "SELECT 1 FROM sessions WHERE id = ? AND parent_session_id IS NULL", (session_id,)).fetchone():
+            if jobs.enqueue(store, "digest", session_id) and worker is not None:
+                worker.wake.set()
 
     @mcp.custom_route("/health", methods=["GET"], include_in_schema=False)
     async def health(request: Request) -> Response:
@@ -218,7 +336,9 @@ def main(argv: list[str] | None = None) -> None:
     stop = threading.Event()
     if not args.no_tail:
         threading.Thread(target=tail_forever, args=(live, store, stop), name="tail", daemon=True).start()
-    app = build_app(cfg, store, live)
+    worker = jobs.Worker(store, live, stop)
+    worker.start()
+    app = build_app(cfg, store, live, worker)
     log.info("memd on %s, store %s", cfg.base_url, cfg.db_path)
     try:
         uvicorn.run(app, host=cfg.host, port=cfg.port, log_level="warning")

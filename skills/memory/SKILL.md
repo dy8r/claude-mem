@@ -16,6 +16,9 @@ A note or an excerpt is a summary. For anything the user might act on (a config 
 ## Remember only what the user confirms
 When the user states a preference ("always", "never", "from now on", "I prefer") or a durable fact, propose: "Want me to remember that?" On yes, call `mcp__mem__remember` with the right `kind`, `scope`, and this session's id as `session_id`. Policy and project facts come back as a proposal; tell the user it waits for their approval. Do not remember transient task details.
 
+## Save a whole session when asked
+When the user asks to save or remember what this session did, follow the `mem-save` skill: `mcp__mem__distill_input` (mode "index"), then `mcp__mem__save_digest`. For a single preference or fact, `remember` is enough.
+
 ## Check the board before shared work
 Before editing files another session may hold, call `mcp__mem__board` and say what you see. After starting a task, call `mcp__mem__claim` with this session's id and one line describing it.
 

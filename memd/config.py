@@ -11,7 +11,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 KEYS = ("host", "port", "pack_budget_tokens", "ticket_prefixes", "ingest_interval_s",
-        "include_projects", "exclude_projects")
+        "include_projects", "exclude_projects",
+        "background_distill", "distill_model", "distill_budget_usd", "distill_min_user_turns", "claude_bin")
 
 
 @dataclass
@@ -25,6 +26,14 @@ class Config:
     ingest_interval_s: float = 10.0
     include_projects: list[str] = field(default_factory=list)  # empty = every project
     exclude_projects: list[str] = field(default_factory=list)
+    # Distillation turns sessions into notes. By default a Claude Code session does it in the app, through
+    # the mem tools (/mem-save, /mem-distill). background_distill = true also has memd run one headless
+    # `claude -p` per finished session; that needs the claude CLI logged in (see memd/distill.py).
+    background_distill: bool = False
+    distill_model: str = "sonnet"
+    distill_budget_usd: float = 0.50  # per call; passed to --max-budget-usd
+    distill_min_user_turns: int = 2   # shorter sessions are not worth a model call
+    claude_bin: str = ""              # empty: find `claude` on PATH
 
     @property
     def db_path(self) -> Path:

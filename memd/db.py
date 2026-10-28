@@ -1,7 +1,8 @@
 """The store: one SQLite file in WAL mode. Schema follows the design doc's data model.
 
 Deviations from the doc, all additive:
-- sessions gains title, pr, file_size and last_line (ingest bookkeeping and nicer search hits).
+- sessions gains title, pr, file_size, last_line and digested_turn (ingest and distill bookkeeping).
+- jobs gains created_at and result.
 - a small `meta` key/value table holds learned settings such as the ticket prefixes seen in branch names.
 - the vec0 tables (chunks_vec, notes_vec) arrive with embeddings in Phase 5; until then the vector term is zero.
 """
@@ -36,7 +37,8 @@ CREATE TABLE IF NOT EXISTS sessions (
   digest_note_id TEXT,
   last_offset INTEGER DEFAULT 0,
   last_line INTEGER DEFAULT 0,
-  file_size INTEGER DEFAULT 0
+  file_size INTEGER DEFAULT 0,
+  digested_turn INTEGER
 );
 CREATE INDEX IF NOT EXISTS sessions_project ON sessions(project_id, started_at);
 
@@ -115,7 +117,8 @@ CREATE TABLE IF NOT EXISTS review_queue (
 
 CREATE TABLE IF NOT EXISTS jobs (
   id TEXT PRIMARY KEY, kind TEXT NOT NULL,
-  target TEXT, status TEXT NOT NULL, started_at TEXT, finished_at TEXT, error TEXT
+  target TEXT, status TEXT NOT NULL, started_at TEXT, finished_at TEXT, error TEXT,
+  created_at TEXT, result TEXT
 );
 
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -159,8 +162,21 @@ def connect(path: Path) -> sqlite3.Connection:
     return conn
 
 
+# Columns added after a store may already exist; init() adds whichever are missing.
+MIGRATIONS = {
+    "sessions": {"digested_turn": "INTEGER"},
+    "jobs": {"created_at": "TEXT", "result": "TEXT"},
+}
+
+
 def init(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
+    for table, cols in MIGRATIONS.items():
+        have = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+        for col, decl in cols.items():
+            if col not in have:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+    conn.execute("CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status, created_at)")
     try:
         os.chmod(conn.execute("PRAGMA database_list").fetchone()["file"], 0o600)
     except (OSError, TypeError):
