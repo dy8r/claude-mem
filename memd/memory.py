@@ -2,7 +2,7 @@
 
 import json
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 from . import db, search
 from .db import Store
@@ -257,7 +257,7 @@ def _get_session(conn, session_id: str) -> dict:
 
 
 def board(store: Store, project: str | None = None, exclude_session: str | None = None) -> list[dict]:
-    cutoff = (datetime.now(timezone.utc) - timedelta(minutes=BOARD_STALE_MINUTES)).isoformat().replace("+00:00", "Z")
+    cutoff = db.ago(minutes=BOARD_STALE_MINUTES)
     args: list = [cutoff]
     sql = """SELECT b.*, s.title FROM board b LEFT JOIN sessions s ON s.id = b.session_id
              WHERE b.released_at IS NULL AND b.heartbeat_at >= ?"""

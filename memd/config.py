@@ -13,7 +13,7 @@ from pathlib import Path
 KEYS = ("host", "port", "pack_budget_tokens", "ticket_prefixes", "ingest_interval_s",
         "include_projects", "exclude_projects",
         "background_distill", "distill_model", "distill_budget_usd", "distill_min_user_turns", "claude_bin",
-        "recall_mode", "recall_min_similarity", "recall_min_relevance")
+        "recall_mode", "recall_min_similarity", "recall_min_relevance", "pr_poll_interval_s", "nightly_hour")
 
 
 @dataclass
@@ -39,6 +39,8 @@ class Config:
     recall_mode: str = "log"
     recall_min_similarity: float = 0.60   # vector pre-filter
     recall_min_relevance: float = 0.0     # cross-encoder gate
+    pr_poll_interval_s: int = 300         # gh polling for merged PRs
+    nightly_hour: int = 3                 # consolidation runs once a day after this local hour
 
     @property
     def db_path(self) -> Path:

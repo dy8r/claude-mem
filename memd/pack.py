@@ -2,7 +2,7 @@
 
 import math
 import os
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from fnmatch import fnmatch
 
 from . import db, memory
@@ -120,7 +120,7 @@ def build_with_ids(store: Store, project_id: str | None, session_id: str | None 
 
     # 5. the last digest here, if fresh
     if project_id:
-        cutoff = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat().replace("+00:00", "Z")
+        cutoff = db.ago(hours=24)
         digest = conn.execute(
             """SELECT * FROM notes WHERE status = 'active' AND kind = 'digest' AND project_id = ? AND created_at >= ?
                ORDER BY created_at DESC LIMIT 1""",
@@ -129,6 +129,21 @@ def build_with_ids(store: Store, project_id: str | None, session_id: str | None 
         if digest:
             sections.append(f"## Last session here\n{digest['title']} — {digest['body']} [mem:{digest['id']}]")
             section_ids.append([digest["id"]])
+
+    # 6. upkeep nudges, lowest priority: merged PRs to debrief here, notes to tidy
+    if project_id:
+        from . import prs as _prs
+
+        upkeep = [f"- PR merged: {p['title'] or p['url']} ({p['url']}): /mem-debrief would record what it settled"
+                  for p in _prs.pending(store, project_id)[:3]]
+        pairs = conn.execute(
+            """SELECT COUNT(*) FROM consolidation c JOIN notes a ON a.id = c.a_id
+               WHERE c.decided_at IS NULL AND a.project_id = ?""", (project_id,)).fetchone()[0]
+        if pairs:
+            upkeep.append(f"- {pairs} pair(s) of notes may repeat or contradict each other: /mem-tidy")
+        if upkeep:
+            sections.append("## Memory upkeep (mention once if the user has a moment)\n" + "\n".join(upkeep))
+            section_ids.append([])
 
     out, carried, used = [], set(), 0
     for text, ids in zip(sections, section_ids, strict=True):

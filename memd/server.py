@@ -10,6 +10,7 @@ import logging
 import sys
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -22,7 +23,8 @@ from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse, Response
 
-from . import config, db, distill, embed, hooks, ingest, jobs, memory, pack, projects, recall, review, search
+from . import (config, consolidate, db, distill, embed, hooks, ingest, jobs, memory, pack, projects, prs, recall,
+               review, search)
 from .db import Store
 
 log = logging.getLogger("memd")
@@ -61,6 +63,23 @@ class Digest(BaseModel):
     title: str
     body: str
     source_turns: list[int]
+
+
+class DebriefItem(BaseModel):
+    title: str
+    body: str
+    entities: list[str] = []
+
+
+class DebriefProposal(BaseModel):
+    kind: Literal["policy", "project_fact"]
+    scope: Literal["global", "project"]
+    title: str
+    body: str
+    problem: str
+    cause: str
+    fix: str
+    where: str
 
 
 class Proposal(BaseModel):
@@ -198,6 +217,42 @@ def build_app(cfg: config.Config, store: Store, live: config.Live | None = None,
         if not id or not decision:
             raise ValueError("decide needs id and decision")
         return review.decide(store, id, decision, edited_title, edited_body)
+
+    @tool(name="debrief_input", description=(
+        "Step 1 of debriefing a merged PR (/mem-debrief): the rules, the PR's description and review feedback, the "
+        "sessions on its branch and the notes they saved, and open plans for its ticket. With no pr, lists merged PRs "
+        "still waiting for a debrief. Then call save_debrief."))
+    def debrief_input(pr: str | None = None, project: str | None = None) -> dict:
+        if not pr:
+            rows = prs.pending(store, memory.resolve_project_arg(store, project) if project else None)
+            return {"rows": [{k: r[k] for k in ("url", "title", "merged_at")} for r in rows],
+                    "summary": f"{len(rows)} merged PR(s) waiting for a debrief"}
+        out = prs.debrief_input(store, pr)
+        out["instructions"] = (distill.prompt_path().parent / "debrief.md").read_text()
+        out["summary"] = "Follow the instructions, then call save_debrief with this pr."
+        return out
+
+    @tool(name="save_debrief", description=(
+        "Step 2 of debriefing a merged PR: a digest, one decision per settled question, ids of plans the merge "
+        "completes, and proposals for review feedback that should change future work (they wait in /mem-review)."))
+    def save_debrief(pr: str, digest: DebriefItem, decisions: list[DebriefItem] | None = None,
+                     proposals: list[DebriefProposal] | None = None, closed_plans: list[str] | None = None) -> dict:
+        counts = prs.save_debrief(store, pr, digest.model_dump(), [d.model_dump() for d in decisions or []],
+                                  [p.model_dump() for p in proposals or []], closed_plans or [])
+        return {**counts, "summary": "debrief saved: " + ", ".join(f"{v} {k}" for k, v in counts.items() if v)}
+
+    @tool(name="tidy", description=(
+        "Consolidation (/mem-tidy). action='list' returns pairs of notes that may say the same or contradicting "
+        "things; action='decide' records your judgement for one pair: 'same' (fold the newer into the older), "
+        "'newer' (the newer replaces the older), or 'different' (keep both)."))
+    def tidy(action: Literal["list", "decide"], id: int | None = None,
+             verdict: Literal["same", "newer", "different"] | None = None) -> dict:
+        if action == "list":
+            rows = consolidate.pending(store)
+            return {"rows": rows, "summary": f"{len(rows)} pair(s) to judge"}
+        if id is None or verdict is None:
+            raise ValueError("decide needs id and verdict")
+        return consolidate.decide(store, id, verdict)
 
     @tool(name="sessions", description=(
         "Recent sessions with their titles, branches and PRs. Use when asked what happened lately in a repo. "
@@ -366,6 +421,30 @@ def embed_forever(store: Store, embedder, stop: threading.Event, interval: float
         stop.wait(interval)
 
 
+def upkeep_forever(store: Store, live: config.Live, stop: threading.Event) -> None:
+    """PR polling every few minutes, consolidation once a night after nightly_hour (local time)."""
+    embed.background_thread()
+    while not stop.is_set():
+        cfg = live.get()
+        try:
+            res = prs.poll(store)
+            if res["newly_merged"]:
+                log.info("merged since last check: %s", ", ".join(res["newly_merged"]))
+                if cfg.background_distill:
+                    for url in res["newly_merged"]:
+                        jobs.enqueue(store, "debrief", url)
+        except Exception:
+            log.exception("PR poll failed")
+        try:
+            last = db.get_meta(store.conn(), "last_consolidation") or ""
+            now = datetime.now()
+            if now.hour >= cfg.nightly_hour and last[:10] < now.astimezone(timezone.utc).strftime("%Y-%m-%d"):
+                log.info("consolidation: %s", consolidate.nightly(store))
+        except Exception:
+            log.exception("consolidation failed")
+        stop.wait(cfg.pr_poll_interval_s)
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="memd", description="memory daemon for Claude Code")
     parser.add_argument("--port", type=int)
@@ -385,6 +464,7 @@ def main(argv: list[str] | None = None) -> None:
     embedder = embed.Embedder(cfg.home / "models")
     threading.Thread(target=embedder.warm, name="warm", daemon=True).start()
     threading.Thread(target=embed_forever, args=(store, embedder, stop), name="embed", daemon=True).start()
+    threading.Thread(target=upkeep_forever, args=(store, live, stop), name="upkeep", daemon=True).start()
     app = build_app(cfg, store, live, worker, embedder)
     log.info("memd on %s, store %s", cfg.base_url, cfg.db_path)
     try:

@@ -1,6 +1,6 @@
 """Background jobs: a queue in the `jobs` table and one worker thread in memd that runs them in order.
 
-Only `digest` exists so far (enqueued by SessionEnd). Jobs never run in a hook's request path; a hook only
+`digest` (enqueued at SessionEnd) and `debrief` (a PR merged), both only when background_distill is on. Jobs never run in a hook's request path; a hook only
 enqueues and returns. A job left `running` by a crash goes back to `pending` when memd starts.
 """
 
@@ -57,10 +57,36 @@ def recent(store: Store, limit: int = 20) -> list[dict]:
     return [dict(r) for r in rows]
 
 
+DEBRIEF_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "digest": {"type": "object", "properties": {"title": {"type": "string"}, "body": {"type": "string"}},
+                   "required": ["title", "body"]},
+        "decisions": {"type": "array", "items": {"type": "object", "properties": {
+            "title": {"type": "string"}, "body": {"type": "string"},
+            "entities": {"type": "array", "items": {"type": "string"}}}, "required": ["title", "body"]}},
+        "closed_plans": {"type": "array", "items": {"type": "string"}},
+        "proposals": distill.SCHEMA["properties"]["proposals"],
+    },
+    "required": ["digest", "decisions", "closed_plans", "proposals"],
+}
+
+
 def run_job(store: Store, cfg, job, runner=distill.run_claude) -> dict:
     if job["kind"] == "digest":
         ing = ingest.Ingester(store, cfg.projects_dir, cfg.ticket_prefixes, projects.Selection.from_config(cfg))
         return distill.digest_session(store, cfg, job["target"], runner=runner, ingester=ing)
+    if job["kind"] == "debrief":
+        from . import prs
+
+        material = prs.debrief_input(store, job["target"])
+        prompt = (distill.prompt_path().parent / "debrief.md").read_text()
+        result = runner(cfg, prompt, json.dumps(material, indent=1), DEBRIEF_SCHEMA)
+        out = result["output"]
+        props = [{k: v for k, v in p.items() if k != "source_turns"} for p in out.get("proposals") or []]
+        counts = prs.save_debrief(store, job["target"], out["digest"], out.get("decisions") or [], props,
+                                  out.get("closed_plans") or [])
+        return {**counts, "cost_usd": round(result.get("cost_usd") or 0.0, 4)}
     raise ValueError(f"unknown job kind {job['kind']}")
 
 

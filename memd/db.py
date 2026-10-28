@@ -124,6 +124,19 @@ CREATE TABLE IF NOT EXISTS jobs (
 
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 
+CREATE TABLE IF NOT EXISTS prs (
+  url TEXT PRIMARY KEY, repo TEXT NOT NULL, number INTEGER NOT NULL,
+  title TEXT, head TEXT, state TEXT, merged_at TEXT,
+  first_seen TEXT, last_checked TEXT, debriefed_at TEXT, debrief_note_id TEXT
+);
+
+CREATE TABLE IF NOT EXISTS consolidation (
+  id INTEGER PRIMARY KEY,
+  a_id TEXT NOT NULL, b_id TEXT NOT NULL, similarity REAL,
+  created_at TEXT NOT NULL, decided_at TEXT, verdict TEXT,
+  UNIQUE(a_id, b_id)
+);
+
 CREATE TABLE IF NOT EXISTS recall_log (
   id INTEGER PRIMARY KEY,
   ts TEXT NOT NULL, session_id TEXT, project_id TEXT,
@@ -133,8 +146,20 @@ CREATE TABLE IF NOT EXISTS recall_log (
 """
 
 
+def iso(dt: datetime) -> str:
+    """The one timestamp format in the store (UTC, milliseconds, Z), so text comparison is time comparison."""
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
 def now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+    return iso(datetime.now(timezone.utc))
+
+
+def ago(**delta) -> str:
+    """now - timedelta(**delta), in the store's format: for cutoffs."""
+    from datetime import timedelta
+
+    return iso(datetime.now(timezone.utc) - timedelta(**delta))
 
 
 def parse_iso(ts: str | None) -> datetime | None:

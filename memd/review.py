@@ -15,7 +15,7 @@ DECISIONS = ("approve", "edit", "reject")
 
 def pending(store: Store) -> list[dict]:
     rows = store.conn().execute(
-        """SELECT q.*, n.kind, n.scope, n.title, n.body, n.status AS note_status, n.supersedes,
+        """SELECT q.*, n.rowid AS rid, n.kind, n.scope, n.title, n.body, n.status AS note_status, n.supersedes,
                   n.source_session_id, n.created_at AS note_created_at, s.title AS session_title,
                   old.title AS old_title, old.body AS old_body
            FROM review_queue q JOIN notes n ON n.id = q.proposed_note_id
@@ -35,7 +35,28 @@ def pending(store: Store) -> list[dict]:
         if r["action"] == "supersede":
             item["replaces"] = {"id": r["supersedes"], "title": r["old_title"], "body": r["old_body"]}
         out.append(item)
+    _mark_similar(store, rows, out)
     return out
+
+
+SIMILAR_AT = 0.72
+
+
+def _mark_similar(store: Store, rows, items: list[dict]) -> None:
+    """Point each proposal at waiting proposals that probably say the same thing, so a reviewer sees them
+    together: the same rule raised by three sessions in three wordings."""
+    from . import consolidate
+
+    conn = store.conn()
+    if not consolidate._vec_available(conn):
+        return
+    for i, a in enumerate(rows):
+        for j, b in enumerate(rows):
+            if i == j or (a["kind"], a["scope"]) != (b["kind"], b["scope"]) or "add" not in (a["action"], b["action"]):
+                continue
+            sim = consolidate.similarity(conn, a["rid"], b["rid"])
+            if sim is not None and sim >= SIMILAR_AT:
+                items[i].setdefault("similar_to", []).append(items[j]["id"])
 
 
 def decide(store: Store, review_id: str, decision: str, edited_title: str | None = None,
@@ -124,4 +145,7 @@ def as_table(items: list[dict]) -> str:
                 out.append(f"    {key + ':':<8} {it[key]}")
         src = it.get("source_session_title") or it.get("source_session_id") or ""
         out.append(f"    source:  {src} · {it['created_at'][:10]}")
+        if it.get("similar_to"):
+            nums = [str(k) for k, other in enumerate(items, 1) if other["id"] in it["similar_to"]]
+            out.append(f"    similar: probably the same as [{', '.join(nums)}]")
     return "\n".join(out)

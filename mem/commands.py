@@ -475,6 +475,34 @@ def cmd_config(cfg, args) -> int:
     return 0
 
 
+def cmd_prs(cfg, args) -> int:
+    """PRs memd watches for merges, and which merged ones still want a debrief."""
+    from memd import prs
+    store = _store(cfg)
+    if args.poll:
+        res = prs.poll(store, min_age_s=0)
+        print(f"checked {res['checked']}, {res['merged']} merged, {res['closed']} closed, {res['failed']} unreadable")
+    rows = store.conn().execute("SELECT * FROM prs ORDER BY COALESCE(merged_at, first_seen) DESC LIMIT ?",
+                                (args.limit,)).fetchall()
+    for r in rows:
+        debrief = "debriefed" if r["debriefed_at"] else ("debrief pending" if r["state"] == "MERGED" else "")
+        print(f"{r['state'] or '?':<8} {(r['merged_at'] or '')[:10]:<10} {r['repo']}#{r['number']:<6} "
+              f"{(r['title'] or '')[:60]:<60} {debrief}")
+    return 0
+
+
+def cmd_consolidate(cfg, args) -> int:
+    """Run the nightly consolidation now."""
+    from memd import consolidate
+    store = _store(cfg)
+    res = consolidate.nightly(store)
+    print(", ".join(f"{k.replace('_', ' ')} {v}" for k, v in res.items()))
+    left = consolidate.pending(store)
+    if left:
+        print(f"{len(left)} pair(s) wait for a judgement: /mem-tidy in a session")
+    return 0
+
+
 def cmd_uninstall(cfg, args) -> int:
     from . import install
     return install.uninstall(cfg, dry_run=args.dry_run, purge=args.purge, only=args.only)
@@ -587,6 +615,14 @@ def run(argv: list[str]) -> int:
     cf.add_argument("key", nargs="?")
     cf.add_argument("value", nargs="?")
     cf.set_defaults(fn=cmd_config)
+
+    pr = sub.add_parser("prs", help="PRs watched for merges; --poll checks GitHub now")
+    pr.add_argument("--poll", action="store_true")
+    pr.add_argument("--limit", type=int, default=25)
+    pr.set_defaults(fn=cmd_prs)
+
+    co = sub.add_parser("consolidate", help="run the nightly consolidation now")
+    co.set_defaults(fn=cmd_consolidate)
 
     em = sub.add_parser("embed", help="compute missing vectors now (memd also does it in the background)")
     em.set_defaults(fn=cmd_embed)
