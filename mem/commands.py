@@ -102,13 +102,19 @@ def _describe(sel: projects.Selection) -> str:
     return "; ".join(parts)
 
 
+def _embedder(cfg):
+    from memd import embed
+    return embed.Embedder(cfg.home / "models")
+
+
 def cmd_search(cfg, args) -> int:
     store = _store(cfg)
     pid = memory.resolve_project_arg(store, args.project)
     conn = store.conn()
+    qvec = None if args.keywords_only else _embedder(cfg).query(args.query)
     if args.layer == "ledger":
         rows = search.search_ledger(conn, args.query, pid, args.since, args.until, args.limit,
-                                    roles=["user"] if args.prompts_only else None)
+                                    roles=["user"] if args.prompts_only else None, qvec=qvec)
         if args.json:
             _out({"rows": rows, "summary": search.summary(rows, "excerpts", "ts")})
             return 0
@@ -122,12 +128,14 @@ def cmd_search(cfg, args) -> int:
         print(search.summary(rows, "excerpts", "ts"))
         return 0
     kinds = args.kinds.split(",") if args.kinds else None
-    notes = search.search_notes(conn, args.query, pid, kinds, args.since, args.until, None, args.history, args.limit)
+    notes = search.search_notes(conn, args.query, pid, kinds, args.since, args.until, None, args.history, args.limit,
+                                qvec=qvec)
     if args.json:
         _out({"notes": notes, "summary": search.summary(notes, "notes", "created_at")})
         return 0
     for n in notes:
-        print(f"{n['created_at'][:10]}  {n['kind']:<12} {n['cite']}  {n['title']}")
+        sim = f"  sim {n['similarity']:.2f}" if n.get("similarity") is not None else ""
+        print(f"{n['created_at'][:10]}  {n['kind']:<12} {n['cite']}  {n['title']}{sim}")
         print(textwrap.indent(textwrap.fill(n["body"], 110), "    "))
     print(search.summary(notes, "notes", "created_at"))
     if not notes:
@@ -156,6 +164,14 @@ def cmd_status(cfg, args) -> int:
           + " · distill: in-app (/mem-save, /mem-distill)"
           + (f" + background claude -p ({cfg.distill_model})" if cfg.background_distill else ""))
     print(f"board       {len(memory.board(store))} live sessions")
+    from memd import embed
+    cov = embed.coverage(store)
+    if cov.get("available"):
+        print(f"vectors     {cov['notes']}/{cov['notes_total']} notes, {cov['chunks']}/{cov['chunks_total']} chunks "
+              f"· recall: {cfg.recall_mode} (similarity >= {cfg.recall_min_similarity}, "
+              f"relevance >= {cfg.recall_min_relevance})")
+    else:
+        print("vectors     unavailable (sqlite-vec did not load); search is keywords + recency")
     rows = conn.execute(
         """SELECT p.name, p.root_path,
                   COUNT(DISTINCT CASE WHEN s.parent_session_id IS NULL THEN s.id END) AS sessions,
@@ -376,6 +392,89 @@ def cmd_forget(cfg, args) -> int:
     return 0
 
 
+def cmd_embed(cfg, args) -> int:
+    """Fill in vectors now (memd does this in the background, a batch at a time)."""
+    from memd import embed
+    store, emb = _store(cfg), _embedder(cfg)
+    t0, total = time.time(), {"notes": 0, "chunks": 0}
+    while True:
+        done = embed.embed_pending(store, emb, chunk_batch=256)
+        if not done.get("available"):
+            print("embeddings unavailable: sqlite-vec or the model did not load", file=sys.stderr)
+            return 1
+        total["notes"] += done["notes"]
+        total["chunks"] += done["chunks"]
+        if not done["notes"] and not done["chunks"]:
+            break
+        cov = embed.coverage(store)
+        print(f"  {cov['chunks']}/{cov['chunks_total']} chunks, {cov['notes']}/{cov['notes_total']} notes", file=sys.stderr)
+    print(f"embedded {total['notes']} notes and {total['chunks']} chunks in {time.time() - t0:.1f}s")
+    return 0
+
+
+def cmd_recall(cfg, args) -> int:
+    """What proactive recall would add for a prompt, or the log of what it decided."""
+    from memd import projects, recall
+    store = _store(cfg)
+    if args.log:
+        rows = store.conn().execute(
+            "SELECT ts, mode, injected, prompt, note_ids, similarities FROM recall_log ORDER BY id DESC LIMIT ?",
+            (args.limit,)).fetchall()
+        for r in rows:
+            sims = ", ".join(f"{x[0]:.2f}/{x[1]:+.1f}" if isinstance(x, list) else f"{x:.2f}"
+                             for x in json.loads(r["similarities"]) if x is not None)
+            print(f"{r['ts'][:16].replace('T', ' ')}  {r['mode']:<6} {'injected' if r['injected'] else 'silent  '}  "
+                  f"[{sims}]  {' '.join(r['prompt'].split())[:80]}")
+        return 0
+    if not args.prompt:
+        print("mem recall: give a prompt, or --log", file=sys.stderr)
+        return 2
+    pid = memory.resolve_project_arg(store, args.project) if args.project else projects.resolve(os.getcwd()).id
+    threshold = args.min_similarity if args.min_similarity is not None else cfg.recall_min_similarity
+    notes = recall.candidates(store, _embedder(cfg), args.prompt, pid, None, threshold, cfg.recall_min_relevance)
+    if not notes:
+        print("(silent: nothing similar and relevant enough)")
+        return 0
+    print(recall.render(notes))
+    for n in notes:
+        print(f"  {n['cite']} similarity {n.get('similarity')}, relevance {n.get('relevance')}")
+    return 0
+
+
+def cmd_config(cfg, args) -> int:
+    """Show settings, or set one in ~/.claude-mem/config.toml (memd picks changes up without a restart)."""
+    import dataclasses
+    fields = {f.name: f for f in dataclasses.fields(cfg) if f.name in config.KEYS}
+    if not args.key:
+        for name in config.KEYS:
+            print(f"{name} = {getattr(cfg, name)!r}")
+        return 0
+    if args.key not in fields:
+        print(f"mem config: unknown key {args.key!r}; one of {', '.join(config.KEYS)}", file=sys.stderr)
+        return 2
+    if args.value is None:
+        print(repr(getattr(cfg, args.key)))
+        return 0
+    current = getattr(cfg, args.key)
+    raw = args.value
+    if isinstance(current, bool):
+        value = raw.lower() in ("1", "true", "yes", "on")
+    elif isinstance(current, int):
+        value = int(raw)
+    elif isinstance(current, float):
+        value = float(raw)
+    elif isinstance(current, list):
+        value = [v.strip() for v in raw.split(",") if v.strip()]
+    else:
+        value = raw
+    if args.key == "recall_mode" and value not in ("off", "log", "inject"):
+        print("mem config: recall_mode is off, log or inject", file=sys.stderr)
+        return 2
+    config.save(cfg, **{args.key: value})
+    print(f"{args.key} = {value!r}")
+    return 0
+
+
 def cmd_uninstall(cfg, args) -> int:
     from . import install
     return install.uninstall(cfg, dry_run=args.dry_run, purge=args.purge, only=args.only)
@@ -413,6 +512,7 @@ def run(argv: list[str]) -> int:
     s.add_argument("--limit", type=int, default=8)
     s.add_argument("--history", action="store_true", help="include superseded notes")
     s.add_argument("--prompts-only", action="store_true", help="ledger: only what you typed")
+    s.add_argument("--keywords-only", action="store_true", help="skip semantic (vector) matching")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_search)
 
@@ -482,6 +582,22 @@ def run(argv: list[str]) -> int:
     fg.add_argument("id")
     fg.add_argument("--reason", required=True)
     fg.set_defaults(fn=cmd_forget)
+
+    cf = sub.add_parser("config", help="show settings, or set one: mem config recall_mode inject")
+    cf.add_argument("key", nargs="?")
+    cf.add_argument("value", nargs="?")
+    cf.set_defaults(fn=cmd_config)
+
+    em = sub.add_parser("embed", help="compute missing vectors now (memd also does it in the background)")
+    em.set_defaults(fn=cmd_embed)
+
+    rc = sub.add_parser("recall", help="what proactive recall would add for a prompt; --log for its decisions")
+    rc.add_argument("prompt", nargs="?")
+    rc.add_argument("--project")
+    rc.add_argument("--min-similarity", type=float)
+    rc.add_argument("--log", action="store_true")
+    rc.add_argument("--limit", type=int, default=20)
+    rc.set_defaults(fn=cmd_recall)
 
     u = sub.add_parser("uninstall", help="remove everything `mem install` added; keeps the store unless --purge")
     u.add_argument("--dry-run", action="store_true", help="print what would be removed, change nothing")

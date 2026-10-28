@@ -51,8 +51,15 @@ def board_line(row: dict) -> str:
 
 def build(store: Store, project_id: str | None, session_id: str | None = None, budget_tokens: int = 8000,
           project_name: str | None = None) -> str:
+    return build_with_ids(store, project_id, session_id, budget_tokens, project_name)[0]
+
+
+def build_with_ids(store: Store, project_id: str | None, session_id: str | None = None, budget_tokens: int = 8000,
+                   project_name: str | None = None) -> tuple[str, set[str]]:
+    """The pack text and the ids of the notes it carries (proactive recall never repeats those)."""
     conn = store.conn()
     sections: list[str] = []
+    section_ids: list[list[str]] = [[]]
     header = (
         "Memory: call mcp__mem__search for past decisions and earlier sessions, mcp__mem__board for sibling "
         "sessions, mcp__mem__remember to save a preference the user confirms. Cite notes as [mem:<id>]."
@@ -74,6 +81,7 @@ def build(store: Store, project_id: str | None, session_id: str | None = None, b
     ).fetchall()
     if policy:
         sections.append("## Your standing preferences\n" + "\n".join(_note_line(r) for r in policy))
+        section_ids.append([r["id"] for r in policy])
 
     board_rows = memory.board(store, project_id, exclude_session=session_id) if project_id else []
     mine = [r for r in memory.board(store, project_id) if r["session_id"] == session_id] if project_id else []
@@ -93,19 +101,22 @@ def build(store: Store, project_id: str | None, session_id: str | None = None, b
             hot = r["scope"].startswith("path:") and any(fnmatch(f, "*" + r["scope"][5:]) for f in board_files)
             return (0 if hot else 1, -(r["confidence"] * recency))
 
-        lines, used = [], 0
+        lines, ids, used = [], [], 0
         for r in sorted(facts, key=rank):
             line = _note_line(r)
             if used + tokens(line) > PROJECT_LAYER_TOKENS:
                 break
             lines.append(line)
+            ids.append(r["id"])
             used += tokens(line)
         if lines:
             sections.append(f"## Project: {project_name or project_id}\n" + "\n".join(lines))
+            section_ids.append(ids)
 
     # 4. the board: siblings in this project
     if board_rows:
         sections.append("## Other live sessions in this project\n" + "\n".join(board_line(r) for r in board_rows))
+        section_ids.append([])
 
     # 5. the last digest here, if fresh
     if project_id:
@@ -117,15 +128,19 @@ def build(store: Store, project_id: str | None, session_id: str | None = None, b
         ).fetchone()
         if digest:
             sections.append(f"## Last session here\n{digest['title']} — {digest['body']} [mem:{digest['id']}]")
+            section_ids.append([digest["id"]])
 
-    out, used = [], 0
-    for s in sections:
-        t = tokens(s)
+    out, carried, used = [], set(), 0
+    for text, ids in zip(sections, section_ids, strict=True):
+        t = tokens(text)
         if used + t > budget_tokens:
             remaining = (budget_tokens - used) * 4
             if remaining > 200:
-                out.append(s[:remaining].rsplit("\n", 1)[0] + "\n[memory pack truncated]")
+                kept = text[:remaining].rsplit("\n", 1)[0]
+                out.append(kept + "\n[memory pack truncated]")
+                carried.update(i for i in ids if f"[mem:{i}]" in kept)
             break
-        out.append(s)
+        out.append(text)
+        carried.update(ids)
         used += t
-    return "\n\n".join(out)
+    return "\n\n".join(out), carried

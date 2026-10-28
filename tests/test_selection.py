@@ -144,3 +144,13 @@ def test_ingester_skips_unselected_files(store, world):
     ing = ingest.Ingester(store, world, selection=Selection(include=("terraform",)))
     stats = ing.run()
     assert stats["files"] == 1 and stats["skipped"] == 3
+
+
+def test_mem_config_sets_typed_values(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("MEM_HOME", str(tmp_path))
+    assert commands.run(["config", "recall_mode", "inject"]) == 0
+    assert commands.run(["config", "recall_min_relevance", "1.5"]) == 0
+    assert commands.run(["config", "background_distill", "true"]) == 0
+    assert commands.run(["config", "recall_mode", "loud"]) == 2
+    cfg = config.load()
+    assert (cfg.recall_mode, cfg.recall_min_relevance, cfg.background_distill) == ("inject", 1.5, True)

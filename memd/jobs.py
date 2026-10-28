@@ -71,6 +71,9 @@ class Worker(threading.Thread):
         self.wake = threading.Event()
 
     def run(self) -> None:
+        from . import embed
+
+        embed.background_thread()
         recover(self.store)
         while not self.stop.is_set():
             job = claim_next(self.store)

@@ -66,8 +66,9 @@ def hook_config(mem_bin: str) -> dict:
 
     return {
         "SessionStart": [{"matcher": "startup|resume|clear|compact|fork", "hooks": [h("session-start", timeout=5)]}],
-        # Async until proactive recall (Phase 5) has something to inject; then it becomes a 3 s blocking hook.
-        "UserPromptSubmit": [{"hooks": [h("prompt", **{"async": True})]}],
+        # Blocking (3 s cap) so proactive recall can add context; it answers in tens of ms, and with nothing
+        # to add, or with memd down, it prints nothing.
+        "UserPromptSubmit": [{"hooks": [h("prompt", timeout=3)]}],
         "PostToolUse": [{"matcher": "Edit|Write|MultiEdit|NotebookEdit", "hooks": [h("file-touched", **{"async": True})]}],
         "SessionEnd": [{"hooks": [h("session-end", timeout=1)]}],
     }
@@ -221,7 +222,9 @@ def launchd_plist(cfg) -> bytes:
         "ProgramArguments": [_bin("memd")],
         "RunAtLoad": True,
         "KeepAlive": True,
-        "ProcessType": "Background",
+        # Standard, not Background: macOS runs Background processes on the efficiency cores, which made
+        # prompt-time recall ~10x slower. memd lowers its own background threads instead (embed.background_thread).
+        "ProcessType": "Standard",
         "EnvironmentVariables": {"PATH": path_env},
         "StandardOutPath": str(cfg.home / "memd.log"),
         "StandardErrorPath": str(cfg.home / "memd.log"),
@@ -247,9 +250,22 @@ def install_launchd(cfg, dry_run: bool) -> None:
     if dry_run or not _drives_launchctl():
         return
     domain = f"gui/{os.getuid()}"
-    subprocess.run(["launchctl", "bootout", f"{domain}/{LABEL}"], capture_output=True)
-    res = subprocess.run(["launchctl", "bootstrap", domain, str(path)], capture_output=True, text=True)
+    _stop_agent(domain)
+    for _ in range(5):  # right after a bootout launchd can still answer EIO (error 5); give it a moment
+        res = subprocess.run(["launchctl", "bootstrap", domain, str(path)], capture_output=True, text=True)
+        if res.returncode == 0:
+            break
+        time.sleep(1)
     print("  launchd: " + ("loaded, memd starting" if res.returncode == 0 else f"bootstrap failed: {res.stderr.strip()}"))
+
+
+def _stop_agent(domain: str) -> None:
+    """Boot the agent out and wait until launchd has really let it go."""
+    subprocess.run(["launchctl", "bootout", f"{domain}/{LABEL}"], capture_output=True)
+    for _ in range(50):
+        if subprocess.run(["launchctl", "print", f"{domain}/{LABEL}"], capture_output=True).returncode != 0:
+            return
+        time.sleep(0.1)
 
 
 INSTALLERS = {
@@ -356,7 +372,7 @@ def uninstall_launchd(cfg, dry_run: bool) -> None:
         print("  launchd: would " + " and ".join(steps))
         return
     if loaded:
-        subprocess.run(["launchctl", "bootout", f"{domain}/{LABEL}"], capture_output=True)
+        _stop_agent(domain)
         print("  launchd: stopped memd")
     if path.exists():
         path.unlink()

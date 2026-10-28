@@ -223,13 +223,18 @@ def _get_chunk(conn, chunk_id: int) -> dict:
     }
 
 
-def _session_dict(s) -> dict:
-    return {
+def _session_dict(s, full: bool = True) -> dict:
+    d = {
         "id": s["id"], "project": s["project_name"] if "project_name" in s.keys() else s["project_id"],
         "title": s["title"], "branch": s["branch"], "worktree": s["worktree"], "pr": s["pr"],
         "started_at": s["started_at"], "ended_at": s["ended_at"], "parent_session_id": s["parent_session_id"],
         "transcript_path": s["transcript_path"],
     }
+    if not full:  # list views: what a model needs to pick a session, nothing more
+        d = {k: v for k, v in d.items() if v is not None and k not in ("transcript_path", "worktree", "parent_session_id")}
+        if d.get("started_at"):
+            d["started_at"] = d["started_at"][:16]
+    return d
 
 
 def _get_session(conn, session_id: str) -> dict:
@@ -313,8 +318,9 @@ def sessions(store: Store, project: str | None = None, since: str | None = None,
     args.append(max(1, min(limit, 200)))
     out = []
     for s in store.conn().execute(sql, args).fetchall():
-        d = _session_dict(s)
-        d["digest_title"] = s["digest_title"]
+        d = _session_dict(s, full=False)
+        if s["digest_title"]:
+            d["digest_title"] = s["digest_title"]
         d["prompts"] = s["prompts"]
         out.append(d)
     return out

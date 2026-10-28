@@ -18,13 +18,15 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse, Response
 
-from . import config, db, distill, hooks, ingest, jobs, memory, pack, projects, review, search
+from . import config, db, distill, embed, hooks, ingest, jobs, memory, pack, projects, recall, review, search
 from .db import Store
 
 log = logging.getLogger("memd")
+SLOW_HOOK_MS = 150
 
 INSTRUCTIONS = (
     "Memory of every past Claude Code session on this machine, distilled into notes with sources. "
@@ -73,8 +75,9 @@ class Proposal(BaseModel):
     source_turns: list[int]
 
 
-def build_app(cfg: config.Config, store: Store, live: config.Live | None = None, worker=None):
+def build_app(cfg: config.Config, store: Store, live: config.Live | None = None, worker=None, embedder=None):
     live = live or config.Live(cfg)
+    embedder = embedder or embed.Embedder(cfg.home / "models")
     mcp = MCPServer("mem", instructions=INSTRUCTIONS)
     _tool = mcp.tool
 
@@ -116,12 +119,14 @@ def build_app(cfg: config.Config, store: Store, live: config.Live | None = None,
         limit = max(1, min(limit, search.SEARCH_LIMIT_MAX))
         pid = memory.resolve_project_arg(store, project)
         conn = store.conn()
+        qvec = embedder.query(query)
         if layer == "notes":
-            notes = search.search_notes(conn, query, pid, kinds, since, until, entity, include_history, limit)
+            notes = search.search_notes(conn, query, pid, kinds, since, until, entity, include_history, limit,
+                                        qvec=qvec)
             if notes:
                 notes, cut = search.cap_tokens(notes)
                 return {"notes": notes, "truncated": cut, "summary": search.summary(notes, "notes", "created_at")}
-        rows = search.search_ledger(conn, query, pid, since, until, limit)
+        rows = search.search_ledger(conn, query, pid, since, until, limit, qvec=qvec)
         rows, cut = search.cap_tokens(rows)
         out = {"rows": rows, "layer": "ledger", "truncated": cut,
                "summary": search.summary(rows, "transcript excerpts", "ts")}
@@ -217,8 +222,9 @@ def build_app(cfg: config.Config, store: Store, live: config.Live | None = None,
         "Step 1 of saving a session to memory (/mem-save, /mem-distill). Returns the rules for what to save and the "
         "session's numbered turns. mode='index' (for the session you are in: you already have the conversation) "
         "returns one line per turn so you can cite turn numbers; mode='full' (for a past session) returns the turns' "
-        "text. Then call save_digest."))
-    def distill_input(session_id: str, mode: Literal["index", "full"] = "full") -> dict:
+        "text, split into parts for long sessions: read every part (part=1, 2, ...) before saving. Then call "
+        "save_digest."))
+    def distill_input(session_id: str, mode: Literal["index", "full"] = "full", part: int = 1) -> dict:
         _fresh(session_id)
         sess = memory.get(store, f"session:{session_id}")["rows"][0]
         out = {"instructions": distill.instructions(),
@@ -228,9 +234,16 @@ def build_app(cfg: config.Config, store: Store, live: config.Live | None = None,
         if mode == "index":
             out["turns"] = distill.session_index(store, session_id)
         else:
-            text, info = distill.session_input(store, session_id, None, max_chars=distill.IN_APP_MAX_CHARS)
-            out["text"], out["turn_numbers"] = text, info["turns"]
-        out["summary"] = "Follow the instructions, then call save_digest with this session_id."
+            parts, info = distill.session_parts(store, session_id)
+            if not 1 <= part <= len(parts):
+                raise ValueError(f"part must be between 1 and {len(parts)}")
+            out["part"], out["parts"] = part, len(parts)
+            out["text"], out["turn_numbers"] = parts[part - 1], info["turns"]
+            if part > 1:
+                del out["instructions"]  # already sent with part 1
+        more = out.get("parts", 1) > part
+        out["summary"] = (f"Part {part} of {out['parts']}: call distill_input again with part={part + 1} before saving."
+                          if more else "Follow the instructions, then call save_digest with this session_id.")
         return out
 
     @tool(name="save_digest", description=(
@@ -266,15 +279,29 @@ def build_app(cfg: config.Config, store: Store, live: config.Live | None = None,
         except json.JSONDecodeError:
             return PlainTextResponse("")
         event = request.path_params["event"]
+        started = time.perf_counter()
+        timing = {}
+
+        def timed_recall(p):
+            t = time.perf_counter()
+            try:
+                return recall.on_prompt(store, embedder, current, p, selection)
+            finally:
+                timing["recall_ms"] = round((time.perf_counter() - t) * 1000)
+
         try:
             current = live.get()
-            text = hooks.handle(store, event, payload, current.pack_budget_tokens,
-                                projects.Selection.from_config(current))
+            selection = projects.Selection.from_config(current)
+            text = await run_in_threadpool(hooks.handle, store, event, payload, current.pack_budget_tokens,
+                                           selection, timed_recall)
             if event == "session-end" and current.background_distill:
                 _queue_digest(payload.get("session_id"))
         except Exception:
             log.exception("hook %s failed", event)
             text = ""
+        elapsed = round((time.perf_counter() - started) * 1000)
+        if elapsed > SLOW_HOOK_MS:
+            log.info("slow hook %s: %d ms %s", event, elapsed, timing)
         return PlainTextResponse(text)
 
     def _queue_digest(session_id: str | None) -> None:
@@ -305,6 +332,7 @@ def build_app(cfg: config.Config, store: Store, live: config.Live | None = None,
 def tail_forever(live: config.Live, store: Store, stop: threading.Event) -> None:
     """Poll transcripts every few seconds; offsets make an unchanged file a single stat and one SELECT.
     The project selection is re-read each pass, so `mem index --projects` applies without a restart."""
+    embed.background_thread()
     cfg = live.get()
     ing = ingest.Ingester(store, cfg.projects_dir, cfg.ticket_prefixes, projects.Selection.from_config(cfg))
     if db.get_meta(store.conn(), "ticket_prefixes") is None:
@@ -320,6 +348,22 @@ def tail_forever(live: config.Live, store: Store, stop: threading.Event) -> None
             except Exception:
                 log.exception("ingest failed for %s", path)
         stop.wait(cfg.ingest_interval_s)
+
+
+def embed_forever(store: Store, embedder, stop: threading.Event, interval: float = 15.0) -> None:
+    """Fill in vectors for new notes and chunks, a batch at a time, off every request path."""
+    embed.background_thread()
+    while not stop.is_set():
+        try:
+            done = embed.embed_pending(store, embedder)
+            if not done.get("available"):
+                stop.wait(600)
+                continue
+            if done["notes"] or done["chunks"]:
+                continue  # more to do: keep going
+        except Exception:
+            log.exception("embedding pass failed")
+        stop.wait(interval)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -338,7 +382,10 @@ def main(argv: list[str] | None = None) -> None:
         threading.Thread(target=tail_forever, args=(live, store, stop), name="tail", daemon=True).start()
     worker = jobs.Worker(store, live, stop)
     worker.start()
-    app = build_app(cfg, store, live, worker)
+    embedder = embed.Embedder(cfg.home / "models")
+    threading.Thread(target=embedder.warm, name="warm", daemon=True).start()
+    threading.Thread(target=embed_forever, args=(store, embedder, stop), name="embed", daemon=True).start()
+    app = build_app(cfg, store, live, worker, embedder)
     log.info("memd on %s, store %s", cfg.base_url, cfg.db_path)
     try:
         uvicorn.run(app, host=cfg.host, port=cfg.port, log_level="warning")

@@ -12,7 +12,7 @@ import os
 import sys
 import urllib.request
 
-HOOK_TIMEOUTS = {"session-start": 4.0, "pre-compact": 4.0}
+HOOK_TIMEOUTS = {"session-start": 4.0, "pre-compact": 4.0, "prompt": 2.5}
 
 
 def _base_url() -> str:

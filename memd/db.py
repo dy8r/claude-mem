@@ -4,7 +4,8 @@ Deviations from the doc, all additive:
 - sessions gains title, pr, file_size, last_line and digested_turn (ingest and distill bookkeeping).
 - jobs gains created_at and result.
 - a small `meta` key/value table holds learned settings such as the ticket prefixes seen in branch names.
-- the vec0 tables (chunks_vec, notes_vec) arrive with embeddings in Phase 5; until then the vector term is zero.
+- vectors live in sqlite-vec tables keyed by rowid (notes_vec, chunks_vec), with *_vec_state tables recording
+  what has been embedded; they exist only when sqlite-vec loads, and search falls back to FTS without them.
 """
 
 import os
@@ -122,6 +123,13 @@ CREATE TABLE IF NOT EXISTS jobs (
 );
 
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+
+CREATE TABLE IF NOT EXISTS recall_log (
+  id INTEGER PRIMARY KEY,
+  ts TEXT NOT NULL, session_id TEXT, project_id TEXT,
+  prompt TEXT, note_ids TEXT, similarities TEXT,
+  mode TEXT, injected INTEGER DEFAULT 0
+);
 """
 
 
@@ -151,9 +159,34 @@ def ulid() -> str:
     return "".join(reversed(out))
 
 
+def _load_vec(conn: sqlite3.Connection) -> bool:
+    try:
+        import sqlite_vec
+
+        conn.enable_load_extension(True)
+        sqlite_vec.load(conn)
+        conn.enable_load_extension(False)
+        return True
+    except Exception:
+        return False
+
+
+# Whether sqlite-vec loads in this process; vector tables and vector search exist only when it does.
+VEC_AVAILABLE = _load_vec(sqlite3.connect(":memory:"))
+
+VEC_SCHEMA = """
+CREATE VIRTUAL TABLE IF NOT EXISTS notes_vec USING vec0(embedding float[384] distance_metric=cosine);
+CREATE TABLE IF NOT EXISTS notes_vec_state (rid INTEGER PRIMARY KEY, sha TEXT NOT NULL);
+CREATE VIRTUAL TABLE IF NOT EXISTS chunks_vec USING vec0(embedding float[384] distance_metric=cosine);
+CREATE TABLE IF NOT EXISTS chunks_vec_state (id INTEGER PRIMARY KEY);
+"""
+
+
 def connect(path: Path) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(path, timeout=10, check_same_thread=False, isolation_level=None)
+    if VEC_AVAILABLE:
+        _load_vec(conn)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
@@ -177,6 +210,8 @@ def init(conn: sqlite3.Connection) -> None:
             if col not in have:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
     conn.execute("CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status, created_at)")
+    if VEC_AVAILABLE:
+        conn.executescript(VEC_SCHEMA)
     try:
         os.chmod(conn.execute("PRAGMA database_list").fetchone()["file"], 0o600)
     except (OSError, TypeError):

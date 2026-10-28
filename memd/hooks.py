@@ -76,11 +76,11 @@ def session_start(store: Store, payload: dict, budget_tokens: int = 8000,
     return pack.build(store, project.id, payload.get("session_id"), budget_tokens, project.name)
 
 
-def prompt(store: Store, payload: dict, selection: projects.Selection | None = None) -> str:
+def prompt(store: Store, payload: dict, selection: projects.Selection | None = None, recall=None) -> str:
     # The daemon may have started after this session did; register it on first sight.
     if not _heartbeat(store, payload):
         _register(store, payload, selection)
-    return ""  # proactive recall arrives with embeddings in Phase 5
+    return recall(payload) if recall else ""
 
 
 def file_touched(store: Store, payload: dict, selection: projects.Selection | None = None) -> str:
@@ -128,12 +128,15 @@ HANDLERS = {
 
 
 def handle(store: Store, event: str, payload: dict, budget_tokens: int = 8000,
-           selection: projects.Selection | None = None) -> str:
+           selection: projects.Selection | None = None, recall=None) -> str:
+    """`recall` is a callable(payload) -> hook stdout, supplied by the daemon for UserPromptSubmit."""
     fn = HANDLERS.get(event)
     if fn is None:
         return ""
     if fn is session_start:
         return fn(store, payload, budget_tokens, selection)
-    if fn in (prompt, file_touched):
+    if fn is prompt:
+        return fn(store, payload, selection, recall)
+    if fn is file_touched:
         return fn(store, payload, selection)
     return fn(store, payload)

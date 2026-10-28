@@ -12,7 +12,8 @@ from pathlib import Path
 
 KEYS = ("host", "port", "pack_budget_tokens", "ticket_prefixes", "ingest_interval_s",
         "include_projects", "exclude_projects",
-        "background_distill", "distill_model", "distill_budget_usd", "distill_min_user_turns", "claude_bin")
+        "background_distill", "distill_model", "distill_budget_usd", "distill_min_user_turns", "claude_bin",
+        "recall_mode", "recall_min_similarity", "recall_min_relevance")
 
 
 @dataclass
@@ -34,6 +35,10 @@ class Config:
     distill_budget_usd: float = 0.50  # per call; passed to --max-budget-usd
     distill_min_user_turns: int = 2   # shorter sessions are not worth a model call
     claude_bin: str = ""              # empty: find `claude` on PATH
+    # Proactive recall on each prompt (memd/recall.py): "off", "log" (record only) or "inject".
+    recall_mode: str = "log"
+    recall_min_similarity: float = 0.60   # vector pre-filter
+    recall_min_relevance: float = 0.0     # cross-encoder gate
 
     @property
     def db_path(self) -> Path:

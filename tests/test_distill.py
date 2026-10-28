@@ -216,6 +216,6 @@ def test_undistilled_sessions_filter(store, env):
 
 
 def test_in_app_input_fits_the_mcp_result_limit(store, env):
-    text, _ = distill.session_input(store, "s1", None, max_chars=distill.IN_APP_MAX_CHARS)
-    assert len(text) <= distill.IN_APP_MAX_CHARS
+    parts, info = distill.session_parts(store, "s1")
+    assert len(parts) == 1 and len(parts[0]) <= distill.IN_APP_PART_CHARS and info["turns"] == [0, 1]
     assert "source_turns" in distill.instructions()

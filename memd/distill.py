@@ -24,7 +24,8 @@ CORRECTION = re.compile(
     r"\bnot like that\b|\bfrom now on\b)"
 )
 MAX_INPUT_CHARS = 120_000
-IN_APP_MAX_CHARS = 80_000  # stays under Claude Code's MCP tool-result limit (~25K tokens)
+IN_APP_PART_CHARS = 40_000   # one distill_input part: well under Claude Code's MCP result limit (~25K tokens)
+IN_APP_BUDGET_CHARS = 300_000  # a whole session read in the app, across parts
 MAX_USER_TURN_CHARS = 2_000
 MAX_ASSISTANT_TURN_CHARS = 2_500
 MAX_TITLE = 160
@@ -80,9 +81,18 @@ def prompt_path() -> Path:
     raise DistillError("prompts/digest.md not found next to the package")
 
 
-def session_input(store: Store, session_id: str, since_turn: int | None = None,
-                  max_chars: int = MAX_INPUT_CHARS) -> tuple[str, dict]:
-    """The session as numbered turns for the model, plus facts about what was included."""
+def _cut(text: str, cap: int) -> str:
+    """Keep the start (the plan) and the end (the outcome) of an over-long turn."""
+    if len(text) <= cap:
+        return text
+    half = cap // 2
+    return text[:half] + "\n[…]\n" + text[-half:]
+
+
+def session_blocks(store: Store, session_id: str, since_turn: int | None = None,
+                   budget: int = MAX_INPUT_CHARS) -> tuple[str, list[str], dict]:
+    """(header, one text block per turn, info). Each turn gets an equal share of `budget`, never less than
+    MAX_ASSISTANT_TURN_CHARS, so a two-prompt session of hours of work is not squeezed to a few lines."""
     conn = store.conn()
     s = conn.execute(
         "SELECT s.*, p.name AS project_name FROM sessions s LEFT JOIN projects p ON p.id = s.project_id WHERE s.id = ?",
@@ -108,7 +118,8 @@ def session_input(store: Store, session_id: str, since_turn: int | None = None,
     if s["pr"]:
         header.append(f"PR: {s['pr']}")
     header.append(f"Started: {(s['started_at'] or '')[:16]}")
-    parts, corrections = ["\n".join(header)], 0
+    turn_cap = max(MAX_ASSISTANT_TURN_CHARS, int(budget * 0.9) // max(1, len(turns)))
+    blocks, corrections = [], 0
     for idx in sorted(turns):
         t = turns[idx]
         label = "user" if t["role"] == "user" else "notification" if t["role"] == "tool" else "continued"
@@ -120,25 +131,46 @@ def session_input(store: Store, session_id: str, since_turn: int | None = None,
             block.append(t["user"])
         reply = "\n".join(t["assistant"])
         if reply:
-            if len(reply) > MAX_ASSISTANT_TURN_CHARS:
-                # keep the start (plan) and the end (outcome) of long agentic turns
-                half = MAX_ASSISTANT_TURN_CHARS // 2
-                reply = reply[:half] + "\n[…]\n" + reply[-half:]
-            block.append("Assistant:\n" + reply)
-        parts.append("\n".join(block))
-    text = "\n\n".join(parts)
-    if len(text) > max_chars:
-        keep = max_chars // 2
-        text = text[:keep] + "\n\n[… middle of the session omitted …]\n\n" + text[-keep:]
+            block.append("Assistant:\n" + _cut(reply, turn_cap))
+        blocks.append("\n".join(block))
     info = {
         "turns": sorted(turns),
         "user_turns": sum(1 for t in turns.values() if t["role"] == "user"),
         "corrections": corrections,
-        "chars": len(text),
         "project_id": s["project_id"],
         "last_turn": max(turns) if turns else None,
     }
+    return "\n".join(header), blocks, info
+
+
+def session_input(store: Store, session_id: str, since_turn: int | None = None,
+                  max_chars: int = MAX_INPUT_CHARS) -> tuple[str, dict]:
+    """The session as one text for a single model call (the background path), plus facts about it."""
+    header, blocks, info = session_blocks(store, session_id, since_turn, max_chars)
+    text = "\n\n".join([header, *blocks])
+    if len(text) > max_chars:
+        keep = max_chars // 2
+        text = text[:keep] + "\n\n[… middle of the session omitted …]\n\n" + text[-keep:]
+    info["chars"] = len(text)
     return text, info
+
+
+def session_parts(store: Store, session_id: str, part_chars: int = IN_APP_PART_CHARS,
+                  budget: int = IN_APP_BUDGET_CHARS) -> tuple[list[str], dict]:
+    """The session split into parts that each fit one MCP tool result, whole turns per part."""
+    header, blocks, info = session_blocks(store, session_id, None, budget)
+    parts, cur = [], [header]
+    size = len(header)
+    for block in blocks:
+        block = _cut(block, part_chars - len(header) - 200)
+        if size + len(block) + 2 > part_chars and len(cur) > 1:
+            parts.append("\n\n".join(cur))
+            cur, size = [header + " (continued)"], len(header) + 12
+        cur.append(block)
+        size += len(block) + 2
+    parts.append("\n\n".join(cur))
+    info["chars"] = sum(len(p) for p in parts)
+    return parts, info
 
 
 def instructions() -> str:
