@@ -1,0 +1,9 @@
+{
+  "name": "mem-work",
+  "version": "0.1.0",
+  "description": "Work dashboard from the mem memory server: a band above the prompt and a /work pane linking every chat in flight",
+  "types": "./types/index.d.ts",
+  "author": {
+    "name": "dy8r"
+  }
+}

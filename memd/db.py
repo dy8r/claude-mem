@@ -137,6 +137,11 @@ CREATE TABLE IF NOT EXISTS consolidation (
   UNIQUE(a_id, b_id)
 );
 
+CREATE TABLE IF NOT EXISTS dispatches (
+  id INTEGER PRIMARY KEY,
+  ts TEXT NOT NULL, request TEXT NOT NULL, item_id TEXT, action TEXT NOT NULL, title TEXT
+);
+
 CREATE TABLE IF NOT EXISTS recall_log (
   id INTEGER PRIMARY KEY,
   ts TEXT NOT NULL, session_id TEXT, project_id TEXT,

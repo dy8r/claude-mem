@@ -6,7 +6,7 @@ A local memory layer for coding agents (Claude Code and OpenAI Codex), built fro
 
 ## Status
 
-All seven phases of the doc are built. There are 83 tests.
+All seven phases of the doc are built, plus a dispatcher and a work dashboard. There are 90 tests, plus 2 for the plugin.
 
 | Phase | What works | Verified on real data |
 |---|---|---|
@@ -71,6 +71,30 @@ mem search "why is X a feature flag"      # notes, falling back to raw turns; ad
 mem recall "a prompt"                     # what recall would add; mem recall --log for its decisions
 mem review | mem prs --poll | mem consolidate | mem embed | mem distill --dry-run
 mem status | mem board | mem sessions | mem get chunk:<id> | mem config [key [value]]
+```
+
+## The dispatcher and the work dashboard
+
+Run **`/dispatch`** (or `claude --agent main`) in a fresh chat to make it the front desk:
+1. It shows every work item in flight as a table, with links to each chat.
+2. Each request you type goes to the chat that owns it (`route`, then `SendMessage`), or starts a new chat in its own worktree for new work (`start_session`). New chats are briefed with what memory knows.
+3. It confirms each in one line with a link, so the dispatcher's own context stays small.
+
+You never have to say "this is about ticket X".
+
+How a request is matched:
+- **A ticket key or PR number decides outright.** Naming one that no open item has means new work.
+- **Otherwise similarity ranks the candidates** (on 14 real requests it put the right chat first every time), and a cross-encoder confirms a clear match.
+- **Close calls go to the dispatcher,** which asks you only when two chats genuinely fit.
+
+Each delivery is logged, so follow-ups find the same chat. Work items come from memd's sessions, the board and PR polling. Where Claude's desktop app is present, its chat records add each chat's ID, deep link and archived state. In Codex, which can't message other chats, the dispatcher names the chat and the command to open it.
+
+The **`mem-work`** Claude Code plugin adds the dashboard to every chat:
+- a band above the prompt: "Work: 1 working · 14 idle · 3 PRs open";
+- `/work`, a pane grouped by status with each item's ticket, PR, age and where it stands; its title button switches to that chat.
+
+```
+/plugin install mem-work --marketplace dy8r/claude-mem
 ```
 
 ## How it works
@@ -158,4 +182,4 @@ It backs up every file it changes. The store is kept unless you add `--purge`.
 
 ## Layout
 
-`memd/` daemon (db, ingest, codex, redact, projects, search, embed, recall, pack, hooks, memory, distill, review, prs, consolidate, jobs, server) · `mem/` CLI and installer · `skills/` · `agents/` · `prompts/` · `tests/`
+`memd/` daemon (db, ingest, codex, redact, projects, search, embed, recall, pack, hooks, memory, distill, review, prs, consolidate, work, jobs, server) · `mem/` CLI and installer · `skills/` · `agents/` · `prompts/` · `plugin/mem-work/` (the dashboard plugin) · `tests/`

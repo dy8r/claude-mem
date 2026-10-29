@@ -24,7 +24,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse, Response
 
 from . import (config, consolidate, db, distill, embed, hooks, ingest, jobs, memory, pack, projects, prs, recall,
-               review, search)
+               review, search, work)
 from .db import Store
 
 log = logging.getLogger("memd")
@@ -258,6 +258,33 @@ def build_app(cfg: config.Config, store: Store, live: config.Live | None = None,
             raise ValueError("decide needs id and verdict")
         return consolidate.decide(store, id, verdict)
 
+    @tool(name="work", description=(
+        "The work items in flight: one per chat or worktree, with title, ticket, PR and its state, whether its agent "
+        "is working now, where it stands (its latest recap), the files it holds, and how to reach its chat "
+        "(chat.id for SendMessage, chat.link to open it). For the dispatcher's dashboard (the dispatch skill)."))
+    def work_tool(project: str | None = None, days: Annotated[int, Field(ge=1, le=30)] = work.DASHBOARD_DAYS) -> dict:
+        sel = projects.Selection.from_config(live.get())
+        rows = work.items(store, sel, days=days)
+        if project:
+            pid = memory.resolve_project_arg(store, project)
+            rows = [r for r in rows if r["project"] and memory.resolve_project_arg(store, r["project"]) == pid]
+        counts = {k: sum(1 for r in rows if r["status"] == k) for k in ("working", "idle", "merged")}
+        return {"rows": rows, "summary": f"{counts['working']} working, {counts['idle']} idle, {counts['merged']} merged"}
+
+    @tool(name="route", description=(
+        "Where a request belongs (the dispatch skill): ranks open work items by how well the request fits them. "
+        "action 'send' = one clear match (send it to that chat), 'ask' = a close call (show the candidates and ask), "
+        "'new' = nothing open fits (start a new chat). A ticket key or PR number in the request decides outright."))
+    def route_tool(request: str) -> dict:
+        return work.route(store, embedder, request, projects.Selection.from_config(live.get()))
+
+    @tool(name="dispatched", description=(
+        "Record where the dispatcher sent a request (item_id = the chat it went to, or the new chat's id), so later "
+        "follow-ups route to the same place."))
+    def dispatched(request: str, item_id: str, action: Literal["sent", "started"], title: str | None = None) -> dict:
+        work.log_dispatch(store, request, item_id, action, title)
+        return {"ok": True, "summary": f"recorded: {action} to {title or item_id}"}
+
     @tool(name="sessions", description=(
         "Recent sessions with their titles, branches and PRs. Use when asked what happened lately in a repo. "
         "undistilled=true lists only sessions whose notes have not been written yet (for the mem-distill skill)."))
@@ -376,6 +403,15 @@ def build_app(cfg: config.Config, store: Store, live: config.Live | None = None,
     @mcp.custom_route("/health", methods=["GET"], include_in_schema=False)
     async def health(request: Request) -> Response:
         return JSONResponse({"ok": True, "db": str(cfg.db_path)})
+
+    @mcp.custom_route("/work", methods=["GET"], include_in_schema=False)
+    async def work_page(request: Request) -> Response:
+        if not _local_only(request):
+            return PlainTextResponse("", status_code=403)
+        days = int(request.query_params.get("days", work.DASHBOARD_DAYS))
+        sel = projects.Selection.from_config(live.get())
+        rows = await run_in_threadpool(work.items, store, sel, None, None, min(max(days, 1), 30))
+        return JSONResponse({"rows": rows, "at": db.now_iso()})
 
     @mcp.custom_route("/board", methods=["GET"], include_in_schema=False)
     async def board_page(request: Request) -> Response:

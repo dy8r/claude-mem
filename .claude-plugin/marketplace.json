@@ -1,0 +1,5 @@
+{
+  "name": "claude-mem",
+  "owner": { "name": "dy8r" },
+  "plugins": [{ "name": "mem-work", "source": "./plugin/mem-work" }]
+}
