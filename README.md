@@ -1,148 +1,163 @@
 # claude-mem
 
-A local memory layer for coding agents (Claude Code and OpenAI Codex), built from the [design doc](https://claude.ai/artifact/HpGzLC66mTrTKJtEtraD3t). You use it from the chat with your agent: a short memory block arrives when each session starts, skills save and review what matters, and tools search everything that came before. Nothing leaves the machine.
+Memory and a live session board for Claude Code and Codex, running on your Mac.
 
-`memd` is one local daemon on `127.0.0.1:7077`. It owns the SQLite store at `~/.claude-mem/mem.db` and serves agent hooks at `/hook/<event>` and an MCP server at `/mcp`. `mem` is the CLI for setup and scripts.
+- **Every chat starts knowing what earlier chats decided.** A short block at session start carries your preferences, this repo's facts and gotchas, the sessions running beside it, and where the last one left off.
+- **Any chat can search every past session**, turn by turn, with keywords and local embeddings.
+- **A board shows which chat holds which files**, so several chats can work on one repo, including chats that start other chats, without editing the same files.
 
-## Status
-
-All seven phases of the doc are built, plus a dispatcher and a work dashboard. There are 90 tests, plus 2 for the plugin.
-
-| Phase | What works | Verified on real data |
-|---|---|---|
-| 0 · backfill and search | Indexes every transcript into turn chunks with FTS5, redacts at ingest, and searches raw past turns. | 318 transcripts in 9 s. Three real "why did we…" questions each found the right turn. |
-| 1 · daemon, MCP, startup block | `memd` under launchd, the `mem` MCP server, and the memory block at SessionStart (preferences, project facts and gotchas, sibling sessions, the last session's digest). | The SessionStart hook takes about 60 ms. A session degrades to plain behaviour when memd is down. |
-| 2 · live tail and board | Transcript tail every 10 s, and a live board showing worktree, branch, ticket, PR, task and the files being edited. PreCompact leaves a checkpoint, and a compacted session is pointed back at its own record. | Your two live sandwich sessions appeared on the board with their files. |
-| 3 · distill and review | Sessions distill themselves in the chat (`mem-save`, `mem-distill`). Rules you state become proposals for `mem-review`. Approved global ones are mirrored into `CLAUDE.md` and `AGENTS.md`. | 26 real sessions were distilled in the app, giving 158 notes and 19 waiting proposals. |
-| 4 · debriefs and consolidation | `gh` polling for merged PRs, `mem-debrief`, a nightly consolidation pass, and `mem-tidy` for judging pairs of notes. | 28 PRs polled. One real PR (#4214) was debriefed in the app, and 5 real duplicate pairs were queued. |
-| 5 · embeddings and recall | Local `bge-small-en-v1.5` vectors with hybrid search, and recall on each prompt gated by a cross-encoder. | Recall made 9/10 true matches with 0/22 false fires on real prompts. The prompt hook takes about 150 ms. |
-| 6 · orchestrator | The `main` agent and the `mem-orchestrate` skill. Workers register themselves on the board with `claim`. | Unit-tested only (see below). |
+Nothing leaves the machine. One daemon (`memd`) listens on `127.0.0.1:7077`, everything lives in one SQLite file at `~/.claude-mem/mem.db`, and the models run on the CPU.
 
 ## Install
 
+You need macOS, [uv](https://docs.astral.sh/uv/) and the Claude Code CLI (`claude` on your PATH). `gh` is optional: with it, claude-mem tracks your PRs.
+
+### Ask your agent to do it
+
 ```bash
-uv tool install --editable .
-mem index --list                          # projects found in your transcripts (Claude Code and Codex)
-mem index --projects sandwich,terraform   # or `mem index` for every project
-mem install --dry-run
-mem install                               # Claude Code; also Codex when ~/.codex exists
-mem doctor
+git clone https://github.com/dy8r/claude-mem.git ~/code/claude-mem
 ```
 
-**Claude Code:** `mem install` sets up everything below and backs up each file before writing:
-- registers the MCP server (user scope)
-- merges five hooks into `~/.claude/settings.json`, keeping your other hooks
-- appends a Memory section to `~/.claude/CLAUDE.md`
-- copies the skills to `~/.claude/skills/` and the `main` agent to `~/.claude/agents/`
-- loads a launchd agent that keeps `memd` running
+```bash
+cd ~/code/claude-mem && claude "install this"
+```
 
-**Codex:** run `mem install --only codex`, or let it happen automatically when `~/.codex` exists. It writes:
-- a marked `[mcp_servers.mem]` block in `~/.codex/config.toml`
-- `~/.codex/hooks.json`, with the same `mem hook` commands
-- a marked section in `~/.codex/AGENTS.md`
-- the same skills in `~/.agents/skills/`. The explicit-only ones include `agents/openai.yaml` with `allow_implicit_invocation: false`.
+Opening the folder in the Claude desktop app or in Codex and saying "install this" works too. The agent follows [INSTALL.md](INSTALL.md). It checks the prerequisites, asks which projects to index, shows you every file it will change, and installs only after you say yes. It takes about five minutes.
 
-Codex asks you to trust new hooks once, in its `/hooks` screen. Codex sessions (`~/.codex/sessions/**/rollout-*.jsonl`) are indexed alongside Claude Code's.
+Keep the clone where it is. It's installed in editable mode, so `git pull` is how you update.
 
-## Use it from the chat
+### Or by hand
+
+```bash
+uv tool install --editable .
+mem index --list                          # projects found in your transcripts
+mem index --projects sandwich,terraform   # or `mem index` for all of them
+mem install --dry-run                     # every file it would change
+mem install
+mem doctor                                # every line should say ok
+```
+
+Then **start a new chat**: memory loads when a session starts.
+
+### Check that it works
+
+In the new chat, ask about something you worked on last week ("why did we make X a feature flag?"), or "what else is running right now?". The agent should search memory and cite notes as `[mem:<id>]`. On first use memd downloads two small models (about 150 MB) into `~/.claude-mem/models`; until they're in, search uses keywords only.
+
+### What `mem install` changes
+
+It backs up each file before writing, and `mem uninstall` removes exactly these pieces.
+
+**Claude Code:**
+- registers the `mem` MCP server (user scope);
+- merges five hooks into `~/.claude/settings.json`, keeping your other hooks;
+- appends a Memory section to `~/.claude/CLAUDE.md`;
+- copies the skills to `~/.claude/skills/` and the `main` agent to `~/.claude/agents/`;
+- loads a launchd agent that keeps `memd` running.
+
+**Codex** (when `~/.codex` exists, or with `mem install --only codex`):
+- a marked `[mcp_servers.mem]` block in `~/.codex/config.toml`;
+- `~/.codex/hooks.json`, with the same `mem hook` commands;
+- a marked section in `~/.codex/AGENTS.md`;
+- the same skills in `~/.agents/skills/`.
+
+Codex asks you to trust new hooks once, in its `/hooks` screen.
+
+## Using it
+
+Most of it needs nothing from you. The startup block arrives on its own, the `memory` skill loads on its own for "why / when / did we / what's running" questions, and the board fills itself from the transcripts.
 
 | Skill (`/name` in Claude Code, `$name` in Codex) | What it does |
 |---|---|
-| `memory` | Loads on its own for "why / when / did we / what's running" questions, and when you state a rule to keep. |
-| `mem-save` | Saves the session you're in: its digest, decisions, dead ends, gotchas and proposed rules, each citing its turns. |
-| `mem-distill` | Saves past sessions that aren't saved yet, in batches handed to subagents. |
-| `mem-review` | Approve, edit or reject proposed preferences and project facts. Proposals that look like duplicates are shown together. |
-| `mem-debrief` | Records what a merged PR settled, from its description, reviews and the notes of the sessions on its branch. |
-| `mem-tidy` | Judges note pairs that may repeat or contradict each other: same, newer or different. |
-| `mem-orchestrate` / `claude --agent main` | Splits a ticket by files, runs one worker per worktree, and keeps workers out of each other's files using the board. |
+| `memory` | Searches before the agent asks you to re-explain anything. When you state a rule to keep, it offers to remember it. |
+| `mem-save` | Saves the session you're in: what it did, what was decided, dead ends, gotchas and proposed rules, each citing its turns. |
+| `mem-distill` | Saves past sessions that haven't been saved yet. |
+| `mem-review` | Approve, edit or reject proposed preferences and project facts. Approved global rules are copied into `CLAUDE.md`. |
+| `mem-debrief` | Records what a merged PR settled, from its description, reviews and the sessions on its branch. |
+| `mem-tidy` | Judges pairs of notes that may repeat or contradict each other. |
+| `mem-orchestrate` | Splits a ticket by files and runs one worker per part, using the board to keep them apart. |
+| `dispatch` | Turns a chat into a front desk that routes each request to the chat that owns it. Experimental. |
 
-**Tools** on the `mem` server (`mcp__mem__*`):
-- `search` (notes, or `layer: "ledger"` for raw turns; `session_id` narrows to one session)
-- `get`, `context`, `sessions`, `board`, `claim`
-- `remember`, `supersede`, `forget`, `review`
-- `distill_input` / `save_digest`, `debrief_input` / `save_debrief`, `tidy`
+Rules only become policy through `mem-review`: the agent proposes, you approve.
 
-Policy and project facts only ever change through `review`.
+### Running several chats at once
 
-**CLI:** for setup, scripts and a quick look.
+In the Claude desktop app, a chat can start other chats (`start_session`) and message them (`SendMessage`). Each child gets its own context, and its own worktree if it needs one, and the parent hears back when the child finishes a turn. Use it to split off a bug you found on the way, or to fan one piece of work out over several chats. The desktop app provides the mechanics, and claude-mem adds two things they need:
+- **Memory for the brief.** The parent writes each child's brief from what memory knows (your rules, past decisions, gotchas), and the child starts with the same memory block.
+- **The board for file ownership.** Every chat's edits show up on `mcp__mem__board`, so a child can check before it touches a file another chat holds.
 
-```bash
-mem search "why is X a feature flag"      # notes, falling back to raw turns; add --layer ledger, --keywords-only
-mem recall "a prompt"                     # what recall would add; mem recall --log for its decisions
-mem review | mem prs --poll | mem consolidate | mem embed | mem distill --dry-run
-mem status | mem board | mem sessions | mem get chunk:<id> | mem config [key [value]]
-```
+The pattern that works: one lead chat stays with you, and each child owns a named set of files. When work moves between children, the lead tells the old owner to stop and hands the files to the new one by message.
 
-## The dispatcher and the work dashboard
+**`/dispatch`** (or `claude --agent main`) goes one step further: a chat that does no work itself, shows everything in flight, and sends each request you type to the chat that owns it, or starts a new chat for new work. Routing is still rough.
 
-Run **`/dispatch`** (or `claude --agent main`) in a fresh chat to make it the front desk:
-1. It shows every work item in flight as a table, with links to each chat.
-2. Each request you type goes to the chat that owns it (`route`, then `SendMessage`), or starts a new chat in its own worktree for new work (`start_session`). New chats are briefed with what memory knows.
-3. It confirms each in one line with a link, so the dispatcher's own context stays small.
-
-You never have to say "this is about ticket X".
-
-How a request is matched:
-- **A ticket key or PR number decides outright.** Naming one that no open item has means new work.
-- **Otherwise similarity ranks the candidates** (on 14 real requests it put the right chat first every time), and a cross-encoder confirms a clear match.
-- **Close calls go to the dispatcher,** which asks you only when two chats genuinely fit.
-
-Each delivery is logged, so follow-ups find the same chat. Work items come from memd's sessions, the board and PR polling. Where Claude's desktop app is present, its chat records add each chat's ID, deep link and archived state. In Codex, which can't message other chats, the dispatcher names the chat and the command to open it.
-
-The **`mem-work`** Claude Code plugin adds the dashboard to every chat:
-- a band above the prompt: "Work: 1 working · 14 idle · 3 PRs open";
-- `/work`, a pane grouped by status with each item's ticket, PR, age and where it stands; its title button switches to that chat.
+**`mem-work`** is a desktop-app plugin. It puts a work band above the prompt ("Work: 1 working · 14 idle · 3 PRs open") and adds a `/work` pane linking every chat:
 
 ```
 /plugin install mem-work --marketplace dy8r/claude-mem
 ```
 
+### The `mem` tools and CLI
+
+The agent calls these on the `mem` MCP server (`mcp__mem__*`):
+- `search`, `get`, `context`, `sessions`;
+- `board`, `claim`, `work`, `route`, `dispatched`;
+- `remember`, `supersede`, `forget`, `review`;
+- `distill_input` / `save_digest`, `debrief_input` / `save_debrief`, `tidy`.
+
+The CLI is for setup, scripts and a quick look:
+
+```bash
+mem search "why is X a feature flag"   # notes, falling back to raw turns; --layer ledger, --keywords-only
+mem board                              # live sessions and the files they hold
+mem status | mem sessions | mem get chunk:<id> | mem config [key [value]]
+mem recall "a prompt"                  # what recall would add; --log for its decisions
+mem review | mem prs --poll | mem consolidate | mem embed | mem distill --dry-run
+```
+
 ## How it works
 
-- **Ingest.**
-  - One turn means one prompt plus everything until the next. Assistant work is split into ~3K-character chunks so long agentic turns stay searchable.
-  - Tool output is dropped. Tokens, emails, IPs and home paths are redacted before indexing.
-  - Offsets make the tail incremental. A session that moved between worktrees is indexed once, under the project it ended in.
-- **Search.**
-  - Notes score `0.45·bm25 + 0.45·cosine + 0.10·path × recency × confidence`.
-  - The ledger scores `(0.6·bm25 + 0.4·cosine) × recency`.
-  - Candidates come from both keywords and nearest neighbours. Vectors live in the same SQLite file (sqlite-vec).
-- **Recall** on every prompt searches notes only and passes two gates:
-  - vector similarity of at least 0.60, which conversational prompts rarely pass;
-  - a cross-encoder (ms-marco-MiniLM-L-6) that must judge the note relevant.
+```
+ Claude Code / Codex session
+   │ hooks: SessionStart · UserPromptSubmit · PostToolUse · PreCompact · SessionEnd
+   │ MCP:   mcp__mem__*
+   ▼
+ memd  127.0.0.1:7077 ──── tails ~/.claude/projects/**/*.jsonl and ~/.codex/sessions every 10 s
+   │
+   ▼
+ ~/.claude-mem/mem.db   SQLite: turns (FTS5 + sqlite-vec), notes, board, PRs
+```
 
-  It never repeats a note already in the startup block or already offered in the session. It starts in log-only mode, as the doc asks: `mem recall --log` shows what it would have added, and `mem config recall_mode inject` turns it on.
-- **Distill** happens in the chat. The agent you're talking to reads the rules and the session (`distill_input`, in parts for long sessions) and writes notes (`save_digest`).
-  - Items that cite no real turn are dropped.
-  - A repeated item raises the confidence of the existing note.
-  - A rule you rejected is never raised again.
-  - A newer digest replaces the older one for the same session.
-- **PRs.** `gh` is polled every 5 minutes for PRs your sessions linked. A merge puts a nudge in that repo's startup block until it's debriefed.
-- **Consolidation** runs nightly after 03:00 with no model:
-  - releases stale board rows;
-  - folds near-copy proposals (similarity 0.88 or higher);
-  - merges near-identical episode notes (0.95 or higher; never preferences or project facts);
-  - queues 0.82–0.95 pairs for `mem-tidy`.
-- **Optional background mode.** `mem config background_distill true` makes memd distill each finished session and debrief each merged PR on its own, with headless `claude -p`. It needs the `claude` CLI logged in.
+- **Ingest.** A turn is one prompt plus everything up to the next one. Assistant work is split into chunks of about 3K characters, so long agentic turns stay searchable. Tool output is dropped. Tokens, emails, IPs and home paths are redacted before anything is indexed.
+- **Search.** Notes are scored `0.45·bm25 + 0.45·cosine + 0.10·path`, times recency and confidence. Raw turns are scored `(0.6·bm25 + 0.4·cosine) × (0.5 + 0.5·recency)`. Vectors are `bge-small-en-v1.5` and live in the same SQLite file.
+- **Recall.** On every prompt memd searches notes, and a note is added only if it passes two gates: similarity of at least 0.60, and a cross-encoder (`ms-marco-MiniLM-L-6`) judging it relevant. Recall starts in log-only mode. `mem recall --log` shows what it would have added, and `mem config recall_mode inject` turns it on.
+- **Distill.** The agent you're talking to reads the session (`distill_input`) and writes notes (`save_digest`). Items that cite no real turn are dropped. A repeated item raises the existing note's confidence, and a rule you rejected is never raised again.
+- **PRs.** `gh` is polled every 5 minutes for PRs your sessions linked. A merge puts a nudge in that repo's startup block until the PR is debriefed.
+- **Nightly upkeep** (after 03:00, no model): releases stale board rows, folds near-copy proposals, merges near-identical notes, and queues borderline pairs for `mem-tidy`.
+- **Hooks fail open.** With memd down, `mem hook` prints nothing and exits 0, and the session runs as plain Claude Code.
 
 ## Configuration
 
-`mem config` lists every key, and `mem config <key> <value>` sets one. memd picks the change up without a restart.
+`mem config` lists every key, and `mem config <key> <value>` sets one. memd picks up the change without a restart.
 
 | Key | Default | Meaning |
 |---|---|---|
 | `include_projects` / `exclude_projects` | none | Which projects are indexed (or use `mem index --projects`) |
 | `recall_mode` | `log` | `off`, `log` or `inject` |
 | `recall_min_similarity` / `recall_min_relevance` | 0.60 / 0.0 | Recall's two gates |
-| `background_distill` | false | Headless `claude -p` digests and debriefs |
+| `background_distill` | false | Distill finished sessions and debrief merged PRs with headless `claude -p` |
 | `pr_poll_interval_s` / `nightly_hour` | 300 / 3 | Upkeep timing |
 | `index_codex` | true | Also index `$CODEX_HOME/sessions` |
 
-## Choosing projects
+**Choosing projects.** `mem index --projects a,b` keeps only those projects. A name matches a repo name (`sandwich` matches `org/sandwich` but not `sandwich-streaming`), a full name, a glob or a path. `--exclude a,b` leaves projects out, and `--all` clears both lists. The choice is saved, and the live tail follows it. Projects you leave out are removed from the index, but their transcripts are kept. A name that matches nothing is refused, so a typo can't empty the index.
 
-`mem index --projects a,b` keeps only those projects. A name matches a repo name (`sandwich` matches `org/sandwich` but not `sandwich-streaming`), a full name, a glob or a path. `--exclude a,b` leaves projects out, and `--all` clears both lists.
+## Troubleshooting
 
-The choice is saved, and the live tail follows it. Projects you leave out are removed from the index, but their transcripts and notes are kept. A name that matches nothing is refused, so a typo can't empty the index. Sessions in left-out projects still get your global preferences.
+| Symptom | Fix |
+|---|---|
+| No memory in a chat | Start a new chat; hooks load at session start. Then run `mem doctor`. |
+| `mem doctor`: daemon doesn't answer | Run `tail -50 ~/.claude-mem/memd.log`, then restart memd with `launchctl kickstart -k gui/$(id -u)/com.claude-mem.memd`. |
+| `mem: command not found` | Run `uv tool update-shell` and open a new terminal, or call `~/.local/bin/mem`. |
+| `mcp: claude not on PATH` | Install the Claude Code CLI, then run `mem install` again. |
+| Codex ignores the hooks | Approve them once in Codex's `/hooks` screen. |
 
 ## Uninstall
 
@@ -152,34 +167,15 @@ mem uninstall
 uv tool uninstall claude-mem
 ```
 
-`mem uninstall` removes exactly what was installed, and only that, in this order:
-1. the hooks
-2. the Codex pieces
-3. the marked sections of `CLAUDE.md` and `AGENTS.md`
-4. the skills and the agent
-5. the MCP server (only if it points at memd)
-6. the launchd agent
+`mem uninstall` removes only what `mem install` added, and backs up every file it changes. The store at `~/.claude-mem` is kept unless you add `--purge`.
 
-It backs up every file it changes. The store is kept unless you add `--purge`.
+## Development
 
-## Not verified yet
+```bash
+uv run pytest                         # 90 tests; they sandbox ~/.claude and never touch launchd
+claude plugin test plugin/mem-work    # the dashboard plugin's tests
+```
 
-- **Codex against a real install.** Codex isn't installed on the development machine. The parser, config, hooks and skills follow `codex-rs` v0.165's source and are tested on synthetic rollouts and a sandboxed `CODEX_HOME`. Install Codex, run one session, and check `mem index --list` and `mem doctor`.
-- **The orchestrator on a real ticket.** Board registration through `claim` and the worker protocol are tested. A full run with two workers in two worktrees isn't.
-- **Background `claude -p` mode.** It's tested with a stand-in model only, because the `claude` CLI login on the development machine had expired. The in-app path needs no CLI.
+`memd/` daemon (db, ingest, codex, redact, projects, search, embed, recall, pack, hooks, memory, distill, review, prs, consolidate, work, jobs, server) · `mem/` CLI and installer · `skills/` · `agents/` · `prompts/` · `plugin/mem-work/` the dashboard plugin · `tests/`
 
-## Where this departs from the doc
-
-- **Distillation happens in the chat by default.** The doc runs headless `claude -p`. Here the agent you talk to does the work through the tools, so no API key or CLI login is needed. The headless path is optional.
-- **Recall needs a cross-encoder to agree.** No similarity threshold separated real prompts well on this model (bge-small scores related text about 0.6 and unrelated text about 0.5).
-- **memd runs at standard priority and lowers only its background threads.** launchd's `Background` process type put recall on the efficiency cores, making it about 10× slower.
-- **Long turns are split, and long sessions are paged** to fit tool-result limits.
-- **The default search falls back to raw turns** when no note matches.
-- **The startup block carries the session id**, because MCP calls don't identify their session.
-- **Redaction is a local equivalent of the Workflow Market leak-scan list.** Ticket keys survive only for prefixes seen in your branch names.
-- **The schema has extra tables:** `prs`, `consolidation`, `recall_log`, `meta`, and vector state tables.
-- **It uses `mcp` 2.x,** where `FastMCP` is now `MCPServer`.
-
-## Layout
-
-`memd/` daemon (db, ingest, codex, redact, projects, search, embed, recall, pack, hooks, memory, distill, review, prs, consolidate, work, jobs, server) · `mem/` CLI and installer · `skills/` · `agents/` · `prompts/` · `plugin/mem-work/` (the dashboard plugin) · `tests/`
+[docs/NOTES.md](docs/NOTES.md) has what each phase built, what was verified on real data, what wasn't, and where the code departs from the design doc.
